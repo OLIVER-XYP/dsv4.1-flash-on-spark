@@ -1,0 +1,13 @@
+dsv4.1-flash-on-spark
+Copyright 2026 Yunpeng Xu (徐云鹏), Shenzhen Loop Area Institute (深圳河套学院).
+
+The scripts and report tooling in this repository are licensed under the Apache License,
+Version 2.0. patches/tensorfold-lab.patch modifies the TensorFold tree after the upstream
+MiaAI TensorFold recipe has been applied. The original copyright and license notices apply.
+
+See licenses/MiaAI-NOTICE.txt and licenses/MiaAI-CREDITS.md for the MiaAI-Lab recipe,
+and licenses/TensorFold-NOTICE, licenses/TensorFold-ATTRIBUTION.md and
+licenses/TensorFold-THIRD_PARTY_NOTICES.md for the TensorFold engine and its dependencies.
+
+The NVIDIA NVFP4 checkpoint is pulled separately by the operator. The trace data, NVIDIA
+base images and site-specific NCCL library are fetched or supplied independently.

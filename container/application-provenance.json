@@ -1,0 +1,37 @@
+{
+  "platform": "linux/arm64",
+  "measured_image_config": "sha256:1560dbc9d1eaa74c27ea485fc75242aa7d6f301ae76139835d3c3a7023da403b",
+  "application_config": "sha256:7c335ada2bbf4a5b01e376b8806ab5c0fccf00680eb67fa7188e09e96b1adac0",
+  "runtime_base_image": "nvcr.io/nvidia/pytorch:26.07-py3",
+  "runtime_base_arm64_manifest": "sha256:7531d90bcbe0e43e1f7363029c7e145ce90eebeb494a7b4695fdba0329d7c3c3",
+  "runtime_base_arm64_config": "sha256:15b8de8baabe68e46afc51e88f3ccad5042013bafe8f244ec082ce0bb06d47e3",
+  "site_nccl_sha256": "ddf6bad00676de287cacf21189909c7d87e56681eac37655f7e6278c6290b823",
+  "transformation": "GNU strip --strip-debug; verified allocatable section bytes and virtual addresses",
+  "validation": "GB10 head, measured NVIDIA runtime base, network-disabled tensorfold-native --help, exit 0; no GPU work in this check",
+  "files": [
+    {
+      "path": "native/bin/tensorfold-native",
+      "source_sha256": "aaf491700e70dedfde477b7948e9a3d0ce284ac612a00e66e3d8c33f502c2f00",
+      "application_sha256": "399d5978fae65a749286242f007e7f994127e9d8f709086939f0ac37dd87fd34",
+      "identical_loaded_sections_count": 28
+    },
+    {
+      "path": "bin/tf-dsv41-lanes",
+      "source_sha256": "f71beea8c3212903f1d1ac088e06a73b179c1ba7df039b7e43a465f5d10d967d",
+      "application_sha256": "4e3ee10ac9fa3b8792bade7ca04fc6e333d965663fbf761a846df437197631e6",
+      "identical_loaded_sections_count": 28
+    },
+    {
+      "path": "bin/tf-dsv41-rank-cache",
+      "source_sha256": "a3e3b822f778342aae74596e7b30b84ea55b3476e6479643af0a71941028362c",
+      "application_sha256": "7931a49e9eef795087f71a65a81d0f2c748c78a64b3e8223b09c3b2009364af8",
+      "identical_loaded_sections_count": 28
+    },
+    {
+      "path": "lib/libtfgrammar.so",
+      "source_sha256": "801c4c3434251eecc572b753edeb79162866a0063f3850e73b8a21471b6e284e",
+      "application_sha256": "0675902e9c219836c189970643d4411ce8b9153dc7647136fe0742535bb12c4c",
+      "identical_loaded_sections_count": 24
+    }
+  ]
+}

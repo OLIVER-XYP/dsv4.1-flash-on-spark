@@ -1,0 +1,1979 @@
+TensorFold lab source snapshot. Modified by Yunpeng Xu (徐云鹏), Shenzhen Loop Area Institute (深圳河套学院). Base TensorFold 59402086381a42c74d53053443224eec2790b4c5 plus MiaAI fcef6cf2117460f8453714d4ee756537c1a29995. This archive includes later experimental storage and scheduling changes. See docs/reproduce.md for the tested artifact.
+
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 885f413..89fea07 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -190,14 +190,15 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
+ 
+ /// The CUDA engines a native server opens (native/cuda.zig), over the given runtime and families.
+ fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, lanes: *std.Build.Module, nemotron: *std.Build.Module, core: *std.Build.Module) struct { api: *std.Build.Module, engines: *std.Build.Module, dsv41: *std.Build.Module } {
++    const api = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = lanes }} });
+     // DeepSeek-V4.1-Flash (our port): its module reads the runtime and the lane core, as Nemotron's does
+     const dsv41 = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/dsv41.zig"), .target = target, .optimize = optimize, .link_libc = true });
+     dsv41.addImport("cuda", cuda);
+     dsv41.addImport("lanes", lanes);
+     dsv41.addImport("core", core);
++    dsv41.addImport("engine_api", api);
+     // the RDMA ring's verbs (rdma.zig)
+     dsv41.addImport("fabric", b.createModule(.{ .root_source_file = b.path("zig/src/fabric/fabric.zig"), .target = target, .optimize = optimize, .link_libc = true }));
+-    const api = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = lanes }} });
+     const mod = b.createModule(.{
+         .root_source_file = b.path("zig/src/native/cuda.zig"),
+         .target = target,
+diff --git a/zig/kernels/cuda/dsv41/native.cu b/zig/kernels/cuda/dsv41/native.cu
+index 7362677..3f7e334 100644
+--- a/zig/kernels/cuda/dsv41/native.cu
++++ b/zig/kernels/cuda/dsv41/native.cu
+@@ -1437,7 +1437,7 @@ __device__ __forceinline__ void tiles_of(const int* off, const int* act, const i
+ #define PF_DN8 64, 128, 2, 4, 1, 0, 2, 3
+ #endif
+ #ifndef PF_MINB
+-#define PF_MINB 1
++#define PF_MINB 2
+ #endif
+ #ifndef PF_HINT
+ #define PF_HINT 0
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 18da06a..c72c1af 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -100,6 +100,11 @@ pub const Stats = struct {
+     loop_period: ?u32 = null,
+     /// Prompt prefill duration measured by the engine host, in seconds.
+     prefill_seconds: ?f64 = null,
++    /// Time from entering the lane host's queue to the last admission attempt.
++    queue_seconds: ?f64 = null,
++    /// Verification rounds that included model-drafted tokens and the tokens kept in those rounds.
++    model_draft_rounds: u64 = 0,
++    model_draft_accepted: u64 = 0,
+     /// The drafter's own counters as a JSON object, or empty.
+     telemetry_json: []const u8 = "",
+ };
+@@ -201,6 +206,7 @@ pub const Status = struct {
+     streams: usize = 0,
+     /// Generated tokens held by live streams, excluding their prompts.
+     generation_tokens: u64 = 0,
++    decoding: ?u32 = null,
+ };
+ 
+ pub const SubmitError = error{ Closed, Busy };
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index c7ef694..862a59e 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -36,6 +36,9 @@ pub const LaneHost = struct {
+     /// A Metal engine's keepalive target, set by the family that owns the queue; null keeps the ticker off.
+     keepalive_target: ?api.keepalive.Target = null,
+     live_generated: u64 = 0,
++    live_decoding: u32 = 0,
++    offload_idle_seconds: u32 = 0,
++    idle_since: ?i96 = null,
+     lone: ?api.Lone = null, // the backend's driver for a lone greedy stream; null: every stream in the lane core
+     lone_job: ?*Job = null, // the job that driver holds now
+     cache: ?*pc.Store = null, // kept prompt states (engine thread only); the backend restores and saves them
+@@ -54,6 +57,7 @@ pub const LaneHost = struct {
+     // Track D: a round run between an admitting job's prompt chunks failed (its error): once the prompt's pass has
+     // unwound, every admitted job fails with it, as after any failed round
+     between_failed: ?[]const u8 = null,
++    prefill_quantum_chunks: u8 = 1,
+     fill_next: usize = 0, // next admitted prompt to advance by one chunk
+ 
+     const Mark = struct { at: i96, tokens: u64 };
+@@ -73,6 +77,8 @@ pub const LaneHost = struct {
+         delivered: usize = 0,
+         started: bool = false,
+         prefill_sent: bool = false, // a lone driver's prefilled event went out
++        enqueued: i96,
++        admitted_at: i96 = 0,
+         began: i96 = 0,
+         prefilled: ?i96 = null,
+         entry: ?*pc.Entry = null, // the kept state the backend restores, until its prompt pass reports
+@@ -158,7 +164,7 @@ pub const LaneHost = struct {
+     fn submitFn(ctx: *anyopaque, id: Id, request: *const Request, sink: Sink) SubmitError!void {
+         const h = self(ctx);
+         const job = h.gpa.create(Job) catch return error.Busy;
+-        job.* = .{ .host = h, .id = id, .request = request, .sink = sink };
++        job.* = .{ .host = h, .id = id, .request = request, .sink = sink, .enqueued = std.Io.Clock.awake.now(h.io).toNanoseconds() };
+         h.mutex.lockUncancelable(h.io);
+         defer h.mutex.unlock(h.io);
+         if (h.closing) {
+@@ -204,6 +210,7 @@ pub const LaneHost = struct {
+             .preemptions = 0,
+             .streams = n,
+             .generation_tokens = h.live_generated,
++            .decoding = h.live_decoding,
+         };
+     }
+ 
+@@ -287,7 +294,17 @@ pub const LaneHost = struct {
+         job.reported();
+         h.gpa.free(job.marks);
+         const s = &job.stream;
+-        const stats: Stats = if (job.started) .{ .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null } else .{};
++        const stats: Stats = if (job.started) .{
++            .rounds = s.rounds,
++            .drafted = s.drafted,
++            .accepted = s.accepted,
++            .min_rows = s.min_rows,
++            .loop_period = s.loop_period,
++            .prefill_seconds = if (job.prefilled) |done| nanosToSeconds(done - job.began) else null,
++            .queue_seconds = nanosToSeconds(job.admitted_at - job.enqueued),
++            .model_draft_rounds = s.model_draft_rounds,
++            .model_draft_accepted = s.model_draft_accepted,
++        } else .{};
+         emit(job, .{ .finished = .{ .reason = reason, .stats = stats, .message = message } });
+         if (job.started) {
+             if (s.grammar) |g| g.deinit(h.gpa);
+@@ -297,6 +314,10 @@ pub const LaneHost = struct {
+         h.gpa.destroy(job);
+     }
+ 
++    fn nanosToSeconds(nanos: i96) f64 {
++        return @as(f64, @floatFromInt(@max(0, nanos))) / std.time.ns_per_s;
++    }
++
+     fn noteDecoded(h: *LaneHost, n: usize) void {
+         const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
+         h.mutex.lockUncancelable(h.io);
+@@ -436,6 +457,8 @@ pub const LaneHost = struct {
+ 
+     /// Look up and consume a kept state in the same engine turn: another prompt may evict it at its next mark.
+     fn setup(h: *LaneHost, job: *Job) bool {
++        h.idle_since = null;
++        job.admitted_at = std.Io.Clock.awake.now(h.io).toNanoseconds();
+         const r = job.request;
+         var reuse: lanes.stream.Reuse = .{};
+         job.images = .{ .ctx = @ptrCast(r), .hash = Job.imageKey };
+@@ -488,7 +511,7 @@ pub const LaneHost = struct {
+         return true;
+     }
+ 
+-    /// One chunk per turn, rotating between admitted prompts so arrivals can run before a long prompt ends.
++    /// Give the chosen prompt a bounded number of chunks before checking for new work and running decode again.
+     fn fillOne(h: *LaneHost) void {
+         if (!h.core.fills()) return;
+         const n = h.admitted.items.len;
+@@ -497,22 +520,25 @@ pub const LaneHost = struct {
+             const job = h.admitted.items[i];
+             if (job.prefilled != null) continue;
+             h.fill_next = i + 1;
+-            const first = !job.started;
+-            if (first and !h.setup(job)) return;
+-            const done = h.core.fillStream(&job.stream, first) catch |e| {
+-                if (e == error.Cancelled) {
+-                    _ = h.cancel(job);
+-                } else if (e == error.ContextFull and h.admitted.items.len > 1) {
+-                    _ = h.requeue(job);
+-                } else {
+-                    _ = h.drop(job, h.words(e));
++            for (0..h.prefill_quantum_chunks) |_| {
++                const first = !job.started;
++                if (first and !h.setup(job)) return;
++                const done = h.core.fillStream(&job.stream, first) catch |err| {
++                    if (err == error.Cancelled) {
++                        _ = h.cancel(job);
++                    } else if (err == error.ContextFull and h.admitted.items.len > 1) {
++                        _ = h.requeue(job);
++                    } else {
++                        _ = h.drop(job, h.words(err));
++                    }
++                    return;
++                };
++                job.reported(); // release the cache lookup before another prompt can evict it
++                if (done) {
++                    h.prefilled(job, job.began);
++                    if (h.deliver(job)) h.remove(job);
++                    return;
+                 }
+-                return;
+-            };
+-            job.reported(); // the first step restored it; no dangling cache entry across another prompt's keep
+-            if (done) {
+-                h.prefilled(job, job.began);
+-                if (h.deliver(job)) h.remove(job);
+             }
+             return;
+         }
+@@ -666,12 +692,28 @@ pub const LaneHost = struct {
+         defer h.unlock();
+         h.live_tokens.clearRetainingCapacity();
+         h.live_generated = 0;
++        h.live_decoding = 0;
+         for (h.admitted.items) |job| if (job.started) {
+             h.live_tokens.append(h.gpa, @intCast(job.stream.context.items.len)) catch {};
+             h.live_generated += @intCast(job.stream.emitted().len);
++            if (job.prefilled != null and !job.stream.finished) h.live_decoding += 1;
+         };
+     }
+ 
++    fn idleOffloadReady(h: *LaneHost) bool {
++        if (h.offload_idle_seconds == 0) return false;
++        if (h.queued.items.len != 0 or h.admitted.items.len != 0) {
++            h.idle_since = null;
++            return false;
++        }
++        const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
++        const idle_since = h.idle_since orelse {
++            h.idle_since = now;
++            return false;
++        };
++        return now - idle_since >= @as(i96, h.offload_idle_seconds) * std.time.ns_per_s;
++    }
++
+     fn run(h: *LaneHost) void {
+         while (true) {
+             h.takeCancels();
+@@ -686,6 +728,13 @@ pub const LaneHost = struct {
+                 h.closeAll();
+                 continue;
+             }
++            if (h.idleOffloadReady()) {
++                // Drop the queue lock during I/O. An arriving request can queue while a single snapshot completes.
++                h.unlock();
++                const worked = if (h.cache) |cache| cache.offloadIdle() else false;
++                if (worked) continue;
++                h.lock();
++            }
+             if (h.core.activeCount() == 0) {
+                 if (!h.filling() and h.cancels.items.len == 0 and (h.queued.items.len == 0 or h.admitted.items.len >= h.info_.lanes))
+                     h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index 5161f58..15f2670 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -21,6 +21,7 @@ pub const Model = struct {
+     draft_prior: []const f64 = &.{}, // the head's acceptance by depth until a stream has its own
+     plain_guard: bool = false, // plain rounds compete with drafted depths
+     prepass: bool = false, // streams join the next head pass only where it pays (depth.Rule.prepassSelect)
++    prepass_max_streams: usize = 0, // disable it above this live-stream count (0: no cap)
+     pass_ms: [2]f64 = .{ 0, 0 }, // prepass: a batched head pass's ms, a + b x streams
+     draft_row_ms: f64 = 0.0, // A3: a draft row's ms apart from the streams' rows (0: shared_costs by total rows)
+     drafts: u32 = 1, // head drafts a round at most
+@@ -47,6 +48,7 @@ pub const Config = struct {
+     pipelined: bool,
+     plain_guard: bool,
+     prepass: bool = false,
++    prepass_max_streams: usize = 0,
+     pass_ms: [2]f64 = .{ 0, 0 },
+     draft_row_ms: f64 = 0.0,
+     most_drafts: u32,
+@@ -111,6 +113,7 @@ pub const Config = struct {
+             .pipelined = m.gpu_tokens,
+             .plain_guard = m.plain_guard,
+             .prepass = m.prepass,
++            .prepass_max_streams = m.prepass_max_streams,
+             .pass_ms = m.pass_ms,
+             .draft_row_ms = m.draft_row_ms,
+             .most_drafts = @min(m.drafts, @min(width - 1, max_draft)),
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index f6ce890..8160088 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -59,6 +59,7 @@ pub const Rule = struct {
+     mtp_step_ms: f64,
+     plain_guard: bool,
+     prepass: bool = false,
++    prepass_max_streams: usize = 0, // disable prepass above this round's streams (0: no cap)
+     pass_ms: [2]f64 = .{ 0, 0 }, // prepass: a batched head pass's ms, a + b x streams (measured; TF_DS_PASS_MS)
+     round_streams: usize = 0, // prepass: the shared round's streams, drafting or not (roundStreams sets it)
+     draft_row_ms: f64 = 0.0, // A3 (TF_DS_DRAFT_ROW_MS): a draft row's ms apart from the streams' rows (0: the table alone)
+@@ -185,6 +186,7 @@ pub const Rule = struct {
+     /// (drafts only decide how many rows a round verifies).
+     pub fn prepassSelect(r: *Rule, whos: []Who, depths: []i64) !void {
+         if (!r.prepass or whos.len == 0 or (r.pass_ms[0] == 0 and r.pass_ms[1] == 0)) return;
++        if (r.prepass_max_streams != 0 and r.round_streams > r.prepass_max_streams) return;
+         const n = whos.len;
+         const in = try r.gpa.alloc(bool, n);
+         defer r.gpa.free(in);
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 346e6cc..f49c29a 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -56,6 +56,7 @@ pub const Engine = struct {
+                 .mtp_step_ms = cfg.mtp_step_ms,
+                 .plain_guard = cfg.plain_guard,
+                 .prepass = cfg.prepass,
++                .prepass_max_streams = cfg.prepass_max_streams,
+                 .pass_ms = cfg.pass_ms,
+                 .draft_row_ms = cfg.draft_row_ms,
+                 .node_probabilities = cfg.node_probabilities,
+@@ -395,6 +396,10 @@ pub const Engine = struct {
+                         s.copy_width = if (own_kept == own) @min(e.cfg.max_copy, 2 * width + 1) else e.cfg.first_copy;
+                     }
+                 } else if (p.kind == .head) {
++                    if (own != 0) {
++                        s.model_draft_rounds += 1;
++                        s.model_draft_accepted += own_kept;
++                    }
+                     if (p.lanes) |l| if (s.odds != null) observeLanes(s, l, path);
+                     const ds = try accept.depths(a, parents);
+                     const chain = if (p.branch_from > 0) ds[0..p.branch_from] else ds[0..own_end];
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index b72c04c..1191ec8 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -182,6 +182,8 @@ pub const Stream = struct {
+     rounds: u64 = 0,
+     drafted: u64 = 0,
+     accepted: u64 = 0,
++    model_draft_rounds: u64 = 0,
++    model_draft_accepted: u64 = 0,
+     branch_rows: u64 = 0, // suffix-match branch rows verified (lanes/fill.zig)
+     branch_accepted: u64 = 0, // of those, rows on the accepted path
+     graft_hit: f64 = 1, // recent share of grafted rows kept; a read of the chain that grafted none counts as a miss
+diff --git a/zig/src/core/prompt_cache.zig b/zig/src/core/prompt_cache.zig
+index 7ba65cc..a5b6b72 100644
+--- a/zig/src/core/prompt_cache.zig
++++ b/zig/src/core/prompt_cache.zig
+@@ -27,6 +27,8 @@ pub const Snapshots = struct {
+         trim: ?*const fn (ptr: *anyopaque, room: u64) void = null,
+         /// Whether a save at `at` would take spare storage (no new storage).
+         reuses: ?*const fn (ptr: *anyopaque, at: u32) bool = null,
++        /// Persisted bytes per snapshot, which may exceed its in-memory copy.
++        disk_bytes: ?*const fn (ptr: *anyopaque, at: u32) u64 = null,
+         /// Write `saved` as learned state `key`, in files of the family's own under `dir` (null: nothing kept on disk).
+         write: ?*const fn (ptr: *anyopaque, saved: Saved, dir: [:0]const u8, key: u64) anyerror!void = null,
+         /// Learned state `key` of `at` tokens, read back from its files under `dir` into new storage.
+@@ -42,6 +44,8 @@ pub const Rules = struct {
+     lookahead: u32 = 0,
+     /// Prompt kernels that change arithmetic with a chunk's rows: resume and keep only at the request's chunk starts.
+     planned: bool = false,
++    /// A backend-owned, fixed chunk grid. An empty server chunk plan is normal for this family.
++    fixed_chunk: u32 = 0,
+     /// A mark other than the history's is kept only this far from every other mark and the resume point.
+     min_gap: u32 = 256,
+     /// Shorter prompts keep nothing: below it a mark's extra prompt call costs more than a later turn's reuse saves.
+@@ -57,6 +61,8 @@ pub const Entry = struct {
+     born: u32, // the length of the prompt that kept it: a later turn's is longer
+     used: u64, // the store's clock at its last keep or resume
+     last: []u32, // the last prompt that kept or resumed it
++    starts: []const u32 = &.{}, // the original plan, needed when an idle state is written later
++    idle_checked: bool = false,
+     shared: bool = false, // kept at a shared system block's cut: other conversations resume it, so its own never supersedes it
+ };
+ 
+@@ -99,6 +105,8 @@ pub const Store = struct {
+     shared_keys: std.ArrayList(u64) = .empty, // the tokens of recently planned shared cuts, hashed (at most SHARED_KEYS)
+     imprint: ?*imprint.Imprint = null, // --learn: shared cuts' states on disk, read back by later sessions and servers
+ 
++    idle_offload: bool = false,
++
+     const SHARED_KEYS = 64;
+ 
+     pub fn init(gpa: Allocator, family: Snapshots, rules: Rules, budget: u64) Store {
+@@ -116,6 +124,7 @@ pub const Store = struct {
+         s.family.vtable.drop(s.family.ptr, e.saved);
+         s.gpa.free(e.tokens);
+         s.gpa.free(e.last);
++        s.gpa.free(e.starts);
+         s.gpa.destroy(e);
+     }
+ 
+@@ -137,7 +146,14 @@ pub const Store = struct {
+ 
+     /// Whether a state at `at` may start or end a prompt pass: anywhere, or a chunk start for planned families.
+     fn usable(s: *const Store, at: u32, starts: []const u32) bool {
+-        return at > 0 and (!s.rules.planned or std.mem.indexOfScalar(u32, starts, at) != null);
++        if (at == 0) return false;
++        if (s.rules.fixed_chunk > 0) return at % s.rules.fixed_chunk == 0;
++        return !s.rules.planned or std.mem.indexOfScalar(u32, starts, at) != null;
++    }
++
++    fn cutAt(s: *const Store, starts: []const u32, at: u32) u32 {
++        if (s.rules.fixed_chunk > 0) return at / s.rules.fixed_chunk * s.rules.fixed_chunk;
++        return if (s.rules.planned) floorStart(starts, at) else at;
+     }
+ 
+     /// The longest kept state `prompt` resumes exactly: its tokens a prefix of the prompt, at least one row left.
+@@ -184,8 +200,23 @@ pub const Store = struct {
+         if (e == null) s.counts.misses += 1;
+         const marks_ = try s.fitting(a, try s.marks(a, prompt, if (e) |x| x.at else 0, history_len, shared, starts, if (e) |x| x.last else &.{}));
+         for (shared) |w| { // the shared cuts this pass keeps: their states serve other conversations too
+-            const at = if (s.rules.planned) floorStart(starts, w) else w;
+-            if (std.mem.indexOfScalar(u32, marks_, at) != null) s.noteShared(prompt[0 .. at + s.rules.lookahead]);
++            const at = s.cutAt(starts, w);
++            const n = @as(usize, at) + s.rules.lookahead;
++            if (n > prompt.len) continue;
++            const prefix = prompt[0..n];
++            if (std.mem.indexOfScalar(u32, marks_, at) != null) s.noteShared(prefix);
++
++            // A previously kept in-memory state can become identifiable as shared only on a later request.
++            // That request may resume at the cut, so `marks_` excludes it and no new `keep` runs there.
++            // Promote and learn the exact cut here; never persist a longer entry containing conversation text.
++            if (images.key(at) != 0) continue;
++            for (s.entries.items) |entry| {
++                if (entry.at != at or entry.images != 0 or !std.mem.eql(u32, entry.tokens, prefix)) continue;
++                entry.shared = true;
++                s.noteShared(prefix);
++                if (!s.idle_offload) s.learn(entry, starts);
++                break;
++            }
+         }
+         s.reserve(prompt, e, marks_);
+         return .{ .entry = e, .marks = marks_ };
+@@ -263,7 +294,7 @@ pub const Store = struct {
+         }
+         try want.appendSlice(a, shared);
+         for (want.items, 0..) |w, k| {
+-            const at = if (s.rules.planned) floorStart(starts, w) else w;
++            const at = s.cutAt(starts, w);
+             if (at <= from or at + s.rules.lookahead > prompt.len or at >= prompt.len or !s.usable(at, starts)) continue;
+             if (k > 0) { // the history's mark always; the others only away from it, each other and the resume point
+                 if (at - from < s.rules.min_gap) continue;
+@@ -292,7 +323,9 @@ pub const Store = struct {
+         const shared = std.mem.indexOfScalar(u64, s.shared_keys.items, sharedKey(prompt[0..n])) != null;
+         for (s.entries.items) |e| if (e.at == at and e.images == key and std.mem.eql(u32, e.tokens, prompt[0..n])) {
+             e.used = s.clock; // the same state again: no copy
++            e.idle_checked = false;
+             e.shared = e.shared or shared;
++            if (e.shared and key == 0 and !s.idle_offload) s.learn(e, starts);
+             return true;
+         };
+         const bytes = s.family.vtable.bytes(s.family.ptr, at);
+@@ -323,34 +356,64 @@ pub const Store = struct {
+             s.gpa.destroy(e);
+             return s.fail(at, error.OutOfMemory);
+         };
++        const plan = if (s.idle_offload) s.gpa.dupe(u32, starts) catch {
++            s.gpa.free(last);
++            s.gpa.free(tokens);
++            s.gpa.destroy(e);
++            return s.fail(at, error.OutOfMemory);
++        } else &.{};
+         const saved = s.family.vtable.save(s.family.ptr, owner, at) catch |err| {
++            s.gpa.free(plan);
+             s.gpa.free(last);
+             s.gpa.free(tokens);
+             s.gpa.destroy(e);
+             return s.fail(at, err);
+         };
+         const charged = if (s.family.vtable.charged) |f| f(s.family.ptr, saved) else bytes;
+-        e.* = .{ .tokens = tokens, .at = at, .images = key, .saved = saved, .bytes = charged, .born = @intCast(prompt.len), .used = s.clock, .last = last, .shared = shared };
++        e.* = .{ .tokens = tokens, .at = at, .images = key, .saved = saved, .bytes = charged, .born = @intCast(prompt.len), .used = s.clock, .last = last, .starts = plan, .shared = shared };
+         s.entries.append(s.gpa, e) catch {
+             s.free(e);
+             return s.fail(at, error.OutOfMemory);
+         };
+         s.held += charged;
+         s.counts.kept += 1;
+-        if (shared and key == 0) s.learn(e, starts); // a learned state is found by its tokens alone: image-free cuts only
++        if (shared and key == 0 and !s.idle_offload) s.learn(e, starts); // a learned state is found by its tokens alone: image-free cuts only
+         if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held); // spare storage only inside what the budget leaves
+         return true;
+     }
+ 
++    /// Persist one eligible idle text checkpoint, then release its GPU copy once the disk entry is visible.
++    /// Call only on the engine's owner thread with no active prefill or decode.
++    pub fn offloadIdle(s: *Store) bool {
++        if (!s.idle_offload) return false;
++        const im = s.imprint orelse return false;
++        const disk_bytes = s.family.vtable.disk_bytes orelse return false;
++        var best: ?usize = null;
++        for (s.entries.items, 0..) |e, i| {
++            if (e.images != 0 or e.idle_checked or disk_bytes(s.family.ptr, e.at) > im.cap) continue;
++            if (best == null or e.at > s.entries.items[best.?].at) best = i;
++        }
++        const i = best orelse return false;
++        const e = s.entries.items[i];
++        e.idle_checked = true;
++        s.learn(e, e.starts);
++        if (im.has(imprint.Imprint.keyOf(e.tokens))) {
++            if (!@import("builtin").is_test) std.log.info("prompt cache: SSD idle offload released {d} tokens", .{e.at});
++            s.remove(i);
++        }
++        return true;
++    }
++
+     /// A shared cut's state written to disk once (--learn): later sessions read it back, after a restart too.
+     fn learn(s: *Store, e: *const Entry, starts: []const u32) void {
+         const im = s.imprint orelse return;
+         const write = s.family.vtable.write orelse return;
+         const key = imprint.Imprint.keyOf(e.tokens);
+-        if (im.has(key) or e.bytes > im.cap) return;
+-        while (!im.fits(e.bytes)) s.unlearn(im, im.victim() orelse return); // the least recently used go first
++        const bytes = if (s.family.vtable.disk_bytes) |size| size(s.family.ptr, e.at) else e.bytes;
++        if (im.has(key) or bytes > im.cap) return;
++        while (!im.fits(bytes)) s.unlearn(im, im.victim() orelse return); // the least recently used go first
+         write(s.family.ptr, e.saved, im.dir, key) catch |err| return note("learning {d} tokens failed ({s})", .{ e.at, @errorName(err) });
+-        im.add(key, e.at, e.tokens, starts, e.bytes) catch |err| return note("learning {d} tokens failed ({s})", .{ e.at, @errorName(err) });
++        im.add(key, e.at, e.tokens, starts, bytes) catch |err| return note("learning {d} tokens failed ({s})", .{ e.at, @errorName(err) });
+         if (!@import("builtin").is_test) std.log.info("prompt cache: learned {d} tokens to disk", .{e.at});
+     }
+ 
+@@ -364,29 +427,36 @@ pub const Store = struct {
+     fn recall(s: *Store, prompt: []const u32, starts: []const u32, have: ?*Entry, images: Images) ?*Entry {
+         const im = s.imprint orelse return have;
+         const read = s.family.vtable.read orelse return have;
+-        const m = im.best(prompt, starts, s.rules.planned, if (have) |x| x.at else 0) orelse return have;
+-        if (images.key(m.at) != 0) return have; // a learned state was kept for a prefix without images
+-        const bytes = s.family.vtable.bytes(s.family.ptr, m.at);
+-        while (bytes <= s.budget and s.held + s.spare() + bytes > s.budget) {
+-            s.remove(s.victimBut(have, prompt) orelse return have);
+-            s.counts.evicted += 1;
++        const minimum = if (have) |x| x.at else 0;
++        const check_plan = s.rules.planned and s.rules.fixed_chunk == 0;
++        while (im.best(prompt, starts, check_plan, minimum)) |m| {
++            if (!s.usable(m.at, starts) or images.key(m.at) != 0) return have;
++            const bytes = s.family.vtable.bytes(s.family.ptr, m.at);
++            while (bytes <= s.budget and s.held + s.spare() + bytes > s.budget) {
++                s.remove(s.victimBut(have, prompt) orelse return have);
++                s.counts.evicted += 1;
++            }
++            if (bytes > s.budget) return have;
++            const e = s.gpa.create(Entry) catch return have;
++            e.* = .{ .tokens = &.{}, .at = m.at, .images = 0, .saved = undefined, .bytes = bytes, .born = @intCast(prompt.len), .used = s.clock, .last = &.{}, .shared = true };
++            e.tokens = s.gpa.dupe(u32, m.tokens) catch return s.drop(e, have, false);
++            e.last = s.gpa.dupe(u32, prompt) catch return s.drop(e, have, false);
++            if (s.idle_offload) e.starts = s.gpa.dupe(u32, m.starts) catch return s.drop(e, have, false);
++            const key = m.key;
++            e.saved = read(s.family.ptr, im.dir, key, m.at) catch |err| {
++                _ = s.drop(e, have, false);
++                if (err == error.ContextFull or err == error.OutOfMemory) return have;
++                note("reading the learned {d} tokens failed ({s}); trying an earlier state", .{ m.at, @errorName(err) });
++                s.unlearn(im, key);
++                continue;
++            };
++            im.touch(key);
++            s.entries.append(s.gpa, e) catch return s.drop(e, have, true);
++            s.held += bytes;
++            if (!@import("builtin").is_test) std.log.info("prompt cache: read {d} learned tokens from disk", .{m.at});
++            return e;
+         }
+-        if (bytes > s.budget) return have;
+-        const e = s.gpa.create(Entry) catch return have;
+-        e.* = .{ .tokens = &.{}, .at = m.at, .images = 0, .saved = undefined, .bytes = bytes, .born = @intCast(prompt.len), .used = s.clock, .last = &.{}, .shared = true };
+-        e.tokens = s.gpa.dupe(u32, m.tokens) catch return s.drop(e, have, false);
+-        e.last = s.gpa.dupe(u32, prompt) catch return s.drop(e, have, false);
+-        const key = m.key;
+-        e.saved = read(s.family.ptr, im.dir, key, m.at) catch |err| {
+-            note("reading the learned {d} tokens failed ({s}); forgotten, a later pass learns them again", .{ e.at, @errorName(err) });
+-            s.unlearn(im, key);
+-            return s.drop(e, have, false);
+-        };
+-        im.touch(key);
+-        s.entries.append(s.gpa, e) catch return s.drop(e, have, true);
+-        s.held += bytes;
+-        if (!@import("builtin").is_test) std.log.info("prompt cache: read {d} learned tokens from disk", .{m.at});
+-        return e;
++        return have;
+     }
+ 
+     /// A half-made recalled entry undone (`saved` once read); the lookup goes on with `have`.
+@@ -394,6 +464,7 @@ pub const Store = struct {
+         if (saved) s.family.vtable.drop(s.family.ptr, e.saved);
+         s.gpa.free(e.tokens);
+         s.gpa.free(e.last);
++        s.gpa.free(e.starts);
+         s.gpa.destroy(e);
+         return have;
+     }
+diff --git a/zig/src/core/prompt_cache_test.zig b/zig/src/core/prompt_cache_test.zig
+index dd3561b..6520059 100644
+--- a/zig/src/core/prompt_cache_test.zig
++++ b/zig/src/core/prompt_cache_test.zig
+@@ -41,7 +41,7 @@ const Fake = struct {
+     }
+     /// With learned states on disk: a state's position and sum in one file.
+     fn learned(f: *Fake) Snapshots {
+-        return .{ .ptr = f, .vtable = &.{ .bytes = bytesFn, .save = saveFn, .restore = restoreFn, .drop = dropFn, .write = writeFn, .read = readFn, .forget = forgetFn } };
++        return .{ .ptr = f, .vtable = &.{ .bytes = bytesFn, .save = saveFn, .restore = restoreFn, .drop = dropFn, .disk_bytes = bytesFn, .write = writeFn, .read = readFn, .forget = forgetFn } };
+     }
+     fn forgetFn(_: *anyopaque, dir: [:0]const u8, key: u64) void {
+         var path: [512]u8 = undefined;
+@@ -465,6 +465,47 @@ test "a learned harness state outlives its store: a fresh session on a new one r
+     }
+ }
+ 
++test "an existing aligned state is learned when a later request identifies its cut as shared" {
++    const gpa = std.testing.allocator;
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var root_buf: [128]u8 = undefined;
++    const root = try std.fmt.bufPrint(&root_buf, "/tmp/tf-learn-promote-{d}", .{std.c.getpid()});
++    defer rmTree(root);
++    const rules: pc.Rules = .{ .lookahead = 1, .planned = true, .min_prompt = 0, .min_gap = 1 };
++    const shared_prefix = [_]u32{ 7, 7, 7, 7, 7 };
++    const first = shared_prefix ++ [_]u32{ 1, 9 };
++    const second = shared_prefix ++ [_]u32{ 2, 9 };
++    const key = imprint.Imprint.keyOf(&shared_prefix);
++    var im = try imprint.Imprint.open(gpa, root, 9, 1 << 30);
++    defer im.deinit();
++    var f: Fake = .{ .gpa = gpa };
++    var s = Store.init(gpa, f.learned(), rules, 1 << 20);
++    defer s.deinit();
++    s.imprint = &im;
++
++    const first_plan = try s.begin(a, &first, 4, &.{}, &.{4}, null);
++    try std.testing.expectEqualSlices(u32, &.{4}, first_plan.marks);
++    try std.testing.expectEqual(fresh(&first), f.pass(&s, &first, first_plan));
++    try std.testing.expect(!im.has(key)); // the first request did not yet classify this mark as shared
++
++    const second_plan = try s.begin(a, &second, 5, &.{4}, &.{4}, null);
++    try std.testing.expectEqual(@as(u32, 4), second_plan.from);
++    try std.testing.expect(im.has(key)); // the old entry was promoted and persisted despite there being no new keep at 4
++    try std.testing.expectEqual(fresh(&second), f.pass(&s, &second, second_plan));
++
++    var reopened = try imprint.Imprint.open(gpa, root, 9, 1 << 30);
++    defer reopened.deinit();
++    var fresh_family: Fake = .{ .gpa = gpa };
++    var fresh_store = Store.init(gpa, fresh_family.learned(), rules, 1 << 20);
++    defer fresh_store.deinit();
++    fresh_store.imprint = &reopened;
++    const restored = try fresh_store.begin(a, &second, 5, &.{4}, &.{4}, null);
++    try std.testing.expectEqual(@as(u32, 4), restored.from);
++    try std.testing.expectEqual(fresh(&second), fresh_family.pass(&fresh_store, &second, restored));
++}
++
+ test "past the learned-state cap the least recently used state is forgotten, and a file that no longer reads is too" {
+     const gpa = std.testing.allocator;
+     var arena: std.heap.ArenaAllocator = .init(gpa);
+@@ -539,3 +580,65 @@ test "a kept state keys the prompt's images: another picture at the same tokens
+     try std.testing.expectEqual(@as(u32, 5), (try s.lookupKeyed(a, &prompt, 5, &.{}, &.{}, later.images())).entry.?.at);
+     try std.testing.expectEqual(@as(u32, 5), (try s.lookupKeyed(a, &prompt, 5, &.{}, &.{}, other.images())).entry.?.at);
+ }
++
++test "a missing learned block falls back to the longest earlier complete cut" {
++    const gpa = std.testing.allocator;
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var root_buf: [128]u8 = undefined;
++    const root = try std.fmt.bufPrint(&root_buf, "/tmp/tf-learn-fallback-{d}", .{std.c.getpid()});
++    defer rmTree(root);
++    var im = try imprint.Imprint.open(gpa, root, 5, 1 << 30);
++    defer im.deinit();
++
++    const prompt = [_]u32{ 7, 5, 9, 6, 7, 3, 2, 1, 4 };
++    const earlier: u32 = 3;
++    const later: u32 = 6;
++    const earlier_key = imprint.Imprint.keyOf(prompt[0..earlier]);
++    const later_key = imprint.Imprint.keyOf(prompt[0..later]);
++    var saved: Fake.State = .{ .at = earlier, .sum = fresh(prompt[0..earlier]) };
++    var f: Fake = .{ .gpa = gpa };
++    try Fake.writeFn(&f, &saved, im.dir, earlier_key);
++    try im.add(earlier_key, earlier, prompt[0..earlier], &.{}, 100);
++    try im.add(later_key, later, prompt[0..later], &.{}, 100);
++    var s = Store.init(gpa, f.learned(), .{ .min_prompt = 0 }, 1 << 20);
++    defer s.deinit();
++    s.imprint = &im;
++
++    const plan = try s.begin(a, &prompt, @intCast(prompt.len), &.{}, &.{}, null);
++    try std.testing.expectEqual(earlier, plan.from);
++    try std.testing.expectEqual(fresh(&prompt), f.pass(&s, &prompt, plan));
++    try std.testing.expect(im.has(earlier_key));
++    try std.testing.expect(!im.has(later_key));
++}
++
++test "an idle private text checkpoint releases memory and a later turn recalls it" {
++    const gpa = std.testing.allocator;
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var root_buf: [128]u8 = undefined;
++    const root = try std.fmt.bufPrint(&root_buf, "/tmp/tf-idle-offload-{d}", .{std.c.getpid()});
++    defer rmTree(root);
++    var im = try imprint.Imprint.open(gpa, root, 9, 1 << 30);
++    defer im.deinit();
++
++    const text = [_]u32{ 11, 12, 13, 14, 15, 16, 17 };
++    const at = 3;
++    const starts: []const u32 = &.{};
++    var f: Fake = .{ .gpa = gpa, .at = at, .sum = fresh(text[0..at]) };
++    var s = Store.init(gpa, f.learned(), .{ .planned = true, .fixed_chunk = at, .min_prompt = 0 }, 1 << 20);
++    defer s.deinit();
++    s.imprint = &im;
++    s.idle_offload = true;
++
++    try std.testing.expect(s.keep(&text, at, null, starts));
++    try std.testing.expectEqual(@as(usize, 1), f.live);
++    try std.testing.expect(s.offloadIdle());
++    try std.testing.expectEqual(@as(usize, 0), f.live);
++    const continued = text ++ [_]u32{ 21, 22 };
++    const plan = try s.begin(a, &continued, at, &.{}, starts, null);
++    try std.testing.expectEqual(@as(u32, at), plan.from);
++    try std.testing.expectEqual(fresh(&continued), f.pass(&s, &continued, plan));
++}
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 3bdb159..443d468 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -24,6 +24,7 @@ const draft = @import("draft.zig");
+ const sampling = @import("sampling.zig");
+ const link = @import("link.zig");
+ const cuda = @import("cuda");
++const snapshot_store = @import("snapshot_store.zig");
+ 
+ const be = lanes.backend;
+ const Model = model.Model;
+@@ -40,7 +41,7 @@ pub const image_piece = 32 << 10;
+ pub var logits_sha = false;
+ 
+ /// The primitives rank 0 sends rank 1 (each frame: kind u8, step u64, its fields little-endian).
+-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, fill_resume = 10, rdma_idle = 11 };
++pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, fill_resume = 10, rdma_idle = 11, snap_persist = 12, snap_load = 13, snap_forget = 14 };
+ 
+ /// A frame being written.
+ pub const Wire = struct {
+@@ -335,6 +336,9 @@ pub const Snap = struct {
+     stale: bool = false,
+     wanted: u64 = 0, // when a request first waited for the live stream that holds these rows (placeKept; 0: none)
+     end: usize = 0, // the extent end of the stream that kept it (placement holds [base, end) back while room allows)
++    persisted: bool = false,
++    namespace: u64 = 0,
++    key: u64 = 0,
+ };
+ 
+ /// How long a request waits for the live stream that holds the kept state it resumes from to end (then it resumes
+@@ -446,7 +450,9 @@ pub const Lanes = struct {
+             .shared_costs = self.sc[0..self.m.eng.round_rows],
+             .draft_probabilities = drafting,
+             .draft_streams = drafting,
+-            .prepass = drafting and prepassOn(),
++            // Gate on the configured served concurrency, not round_streams: C8 can fan out above 8 and must keep prepass.
++            .prepass = drafting and prepassOn() and (prepassMaxStreams() == 0 or self.m.streams <= prepassMaxStreams()),
++            .prepass_max_streams = 0,
+             .pass_ms = passMs(),
+             .draft_row_ms = draftRowMs(),
+         };
+@@ -458,6 +464,11 @@ pub const Lanes = struct {
+         return std.mem.eql(u8, std.mem.span(v), "1");
+     }
+ 
++    /// TF_DS_PREPASS_MAX_STREAMS=N: disable prepass on shared rounds with more than N streams. 0: no cap.
++    fn prepassMaxStreams() usize {
++        const v = std.c.getenv("TF_DS_PREPASS_MAX_STREAMS") orelse return 0;
++        return std.fmt.parseInt(usize, std.mem.span(v), 10) catch 0;
++    }
+     /// TF_DS_PREFILL_YIELD=1: Track D, a decode round of the live streams between a prompt's chunks, and in the served
+     /// host the queued requests admitted between them too (0031's bounded prefill). Unset or any other value: the whole
+     /// prompt first, as served.
+@@ -588,8 +599,8 @@ pub const Lanes = struct {
+         const ids = s.prompt();
+         const len = ids.len;
+         if (len == 0) return error.EmptyPrompt;
++        if (len > m.ctx_cap or s.max_new > m.ctx_cap - len) return error.PromptTooLong;
+         const size = std.mem.alignForward(usize, len + s.max_new + m.eng.round_rows + 2, model.chunk_rows);
+-        if (size > m.ctx_cap) return error.PromptTooLong;
+         releaseFn(self, s);
+         const slot = std.mem.indexOfScalar(bool, self.used[0..self.m.streams], false) orelse return error.NoFreeSlot;
+         var taken: [max_streams][2]usize = undefined;
+@@ -1083,6 +1094,17 @@ pub const Lanes = struct {
+         return of(ptr).m.snapBytes();
+     }
+ 
++    pub fn diskBytesFn(ptr: *anyopaque, at: u32) u64 {
++        const m = of(ptr).m;
++        const minimum = if (std.c.getenv("TF_DS_MOONCAKE_MIN_TOKENS")) |text|
++            std.fmt.parseInt(u32, std.mem.span(text), 10) catch 32768
++        else
++            32768;
++        if (at < minimum) return std.math.maxInt(u64);
++        const extent = m.snapExtentBytes(at) catch return std.math.maxInt(u64);
++        return m.snapBytes() + extent;
++    }
++
+     /// The live state at `at` (the pass stands at that chunk end): the slot's own part copied, the extent's rows kept.
+     pub fn snapSaveFn(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
+         const self = of(ptr);
+@@ -1104,6 +1126,146 @@ pub const Lanes = struct {
+         return sn;
+     }
+ 
++    fn waitSnapshotAcks(self: *Lanes, expected: []const u8) !void {
++        var buf: [64]u8 = undefined;
++        var failure: ?anyerror = null;
++        for (self.m.followers()) |maybe_peer| if (maybe_peer) |peer| {
++            const ack = peer.recv(&buf) catch |err| {
++                failure = err;
++                continue;
++            };
++            if (!std.mem.eql(u8, ack, expected)) failure = failure orelse error.PeerSnapshotFailed;
++        };
++        if (failure) |err| return err;
++    }
++
++    fn snapshotNamespace(dir: []const u8) u64 {
++        return snapshot_store.namespace(dir);
++    }
++
++    pub fn snapWriteFn(ptr: *anyopaque, saved: *anyopaque, dir: [:0]const u8, key: u64) anyerror!void {
++        const self = of(ptr);
++        const sn: *Snap = @ptrCast(@alignCast(saved));
++        if (sn.stale) return error.StaleSnapshot;
++        const namespace = snapshotNamespace(dir);
++        if (try self.begin(.snap_persist)) {
++            try self.wire.int(self.gpa, u64, sn.id);
++            try self.wire.int(self.gpa, u64, namespace);
++            try self.wire.int(self.gpa, u64, key);
++            try self.wire.int(self.gpa, u64, sn.at);
++            try self.wire.int(self.gpa, u64, sn.base);
++            try self.flush();
++        }
++        const result = self.m.snapPersist(sn.buf, sn.base, sn.at, namespace, key) catch |err| {
++            if (self.peer != null) self.waitSnapshotAcks("tf-snapshot-persist-fail") catch {};
++            return err;
++        };
++        if (self.peer != null) try self.waitSnapshotAcks("tf-snapshot-persist-ok");
++        try snapshot_store.writeManifest(dir, .{
++            .namespace = namespace,
++            .key = key,
++            .at = sn.at,
++            .state_bytes = result.state,
++            .extent_bytes = result.extent,
++            .world = self.m.world,
++        });
++        sn.persisted = true;
++        sn.namespace = namespace;
++        sn.key = key;
++    }
++
++    pub fn snapReadFn(ptr: *anyopaque, dir: [:0]const u8, key: u64, at: u32) anyerror!*anyopaque {
++        const self = of(ptr);
++        const manifest = try snapshot_store.readManifest(dir, key);
++        const expected_extent = try self.m.snapExtentBytes(at);
++        if (manifest.namespace != snapshotNamespace(dir) or
++            manifest.at != at or
++            manifest.world != self.m.world or
++            manifest.state_bytes != self.m.snapBytes() or
++            manifest.extent_bytes != expected_extent) return error.SnapshotManifestMismatch;
++        const namespace = manifest.namespace;
++        var used: std.ArrayList([2]usize) = .empty;
++        defer used.deinit(self.gpa);
++        var live = self.streams.valueIterator();
++        while (live.next()) |stream| try used.append(self.gpa, .{ stream.base, stream.end });
++        for (self.snaps.items) |cached| {
++            if (!cached.stale) try used.append(self.gpa, .{ cached.base, cached.base + cached.at });
++        }
++        const base = place(used.items, at, self.m.pool_cap) orelse return error.ContextFull;
++        try self.snaps.ensureUnusedCapacity(self.gpa, 1);
++
++        const sn = try self.gpa.create(Snap);
++        errdefer self.gpa.destroy(sn);
++        const bytes = self.m.snapBytes();
++        sn.* = .{
++            .id = self.next_snap,
++            .at = at,
++            .base = base,
++            .end = base + at,
++            .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, bytes),
++            .persisted = true,
++            .namespace = namespace,
++            .key = key,
++        };
++        errdefer sn.buf.free();
++        self.next_snap += 1;
++        const distributed = try self.begin(.snap_load);
++        if (distributed) {
++            try self.wire.int(self.gpa, u64, sn.id);
++            try self.wire.int(self.gpa, u64, namespace);
++            try self.wire.int(self.gpa, u64, key);
++            try self.wire.int(self.gpa, u64, at);
++            try self.wire.int(self.gpa, u64, base);
++            try self.flush();
++        }
++        errdefer if (distributed) self.dropFollowerSnapshot(sn.id) catch |err| {
++            std.log.err("dsv41: releasing partial snapshot failed: {s}", .{@errorName(err)});
++        };
++        const local = self.loadSnapshot(sn);
++        const peers = if (distributed) self.waitSnapshotAcks("tf-snapshot-load-ok") else {};
++        try local;
++        try peers;
++        self.snaps.appendAssumeCapacity(sn);
++        return sn;
++    }
++
++    fn loadSnapshot(self: *Lanes, sn: *const Snap) !void {
++        try self.m.snapLoadState(sn.buf, sn.at, sn.namespace, sn.key);
++        try self.m.snapLoadExtent(sn.base, sn.at, sn.namespace, sn.key);
++    }
++
++    fn dropFollowerSnapshot(self: *Lanes, id: u64) !void {
++        if (!try self.begin(.snap_drop)) return;
++        try self.wire.int(self.gpa, u64, id);
++        try self.flush();
++    }
++
++    pub fn snapForgetFn(ptr: *anyopaque, dir: [:0]const u8, key: u64) void {
++        const self = of(ptr);
++        const manifest = snapshot_store.readManifest(dir, key) catch |err| {
++            std.log.err("dsv41: reading snapshot {x} manifest for deletion failed: {s}", .{ key, @errorName(err) });
++            return;
++        };
++        if (self.begin(.snap_forget) catch false) {
++            self.wire.int(self.gpa, u64, manifest.namespace) catch return;
++            self.wire.int(self.gpa, u64, key) catch return;
++            self.wire.int(self.gpa, u64, manifest.at) catch return;
++            self.flush() catch |err| {
++                std.log.err("dsv41: sending snapshot {x} deletion failed: {s}", .{ key, @errorName(err) });
++                return;
++            };
++        }
++        self.m.snapDelete(manifest.at, manifest.namespace, key) catch |err| {
++            std.log.err("dsv41: deleting snapshot {x} failed: {s}", .{ key, @errorName(err) });
++            return;
++        };
++        if (self.peer != null) self.waitSnapshotAcks("tf-snapshot-forget-ok") catch |err| {
++            std.log.err("dsv41: follower deletion of snapshot {x} failed: {s}", .{ key, @errorName(err) });
++            return;
++        };
++        snapshot_store.forgetManifest(dir, key);
++    }
++
+     pub fn snapRestoreFn(_: *anyopaque, _: ?*anyopaque, _: *anyopaque) anyerror!void {
+         return error.BackendRestores; // the prompt pass restores, before its first chunk
+     }
+@@ -1113,10 +1275,8 @@ pub const Lanes = struct {
+         const sn: *Snap = @ptrCast(@alignCast(saved));
+         const i = std.mem.indexOfScalar(*Snap, self.snaps.items, sn) orelse return;
+         _ = self.snaps.orderedRemove(i);
+-        if (self.begin(.snap_drop) catch false) {
+-            self.wire.int(self.gpa, u64, sn.id) catch {};
+-            self.flush() catch |err| std.log.err("dsv41: rank 1 kept a dropped prompt state: {s}", .{@errorName(err)});
+-        }
++        self.dropFollowerSnapshot(sn.id) catch |err|
++            std.log.err("dsv41: follower kept a dropped prompt state: {s}", .{@errorName(err)});
+         sn.buf.free();
+         self.gpa.destroy(sn);
+     }
+@@ -1151,12 +1311,16 @@ fn usesRdma(kind: Kind) bool {
+     };
+ }
+ 
+-fn hasRdma(m: *const Model) bool { return m.ring != null or m.rdma_rings != null; }
++fn hasRdma(m: *const Model) bool {
++    return m.ring != null or m.rdma_rings != null;
++}
+ 
+ fn setRdmaIdle(m: *Model, idle: bool) void {
+-    if (m.ring) |r| { if (idle) r.park() else r.wake(); }
++    if (m.ring) |r| {
++        if (idle) r.park() else r.wake();
++    }
+     if (m.rdma_rings) |rs| {
+-        for ([_]*@import("rdma.zig").Ring{rs.all4, rs.col, rs.pair}) |r| {
++        for ([_]*@import("rdma.zig").Ring{ rs.all4, rs.col, rs.pair }) |r| {
+             if (idle) r.park() else r.wake();
+         }
+     }
+@@ -1217,6 +1381,9 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
+             9 => .done,
+             10 => .fill_resume,
+             11 => .rdma_idle,
++            12 => .snap_persist,
++            13 => .snap_load,
++            14 => .snap_forget,
+             else => return error.BadFrame,
+         };
+         if (usesRdma(kind) and rdma_idle) {
+@@ -1344,6 +1511,65 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
+                     b.free();
+                 }
+             },
++            .snap_persist => {
++                const id = try r.int(u64);
++                const namespace = try r.int(u64);
++                const key = try r.int(u64);
++                const at: usize = @intCast(try r.int(u64));
++                const base: usize = @intCast(try r.int(u64));
++                const b = kept.get(id) orelse {
++                    try peer.send("tf-snapshot-persist-fail");
++                    continue;
++                };
++                _ = m.snapPersist(b, base, at, namespace, key) catch |err| {
++                    try peer.send("tf-snapshot-persist-fail");
++                    refused(err);
++                    continue;
++                };
++                try peer.send("tf-snapshot-persist-ok");
++            },
++            .snap_load => {
++                const id = try r.int(u64);
++                const namespace = try r.int(u64);
++                const key = try r.int(u64);
++                const at: usize = @intCast(try r.int(u64));
++                const base: usize = @intCast(try r.int(u64));
++                var b = cuda.DeviceBuffer.alloc(m.ctx.d, m.snapBytes()) catch |err| {
++                    try peer.send("tf-snapshot-load-fail");
++                    refused(err);
++                    continue;
++                };
++                m.snapLoadState(b, at, namespace, key) catch |err| {
++                    b.free();
++                    try peer.send("tf-snapshot-load-fail");
++                    refused(err);
++                    continue;
++                };
++                m.snapLoadExtent(base, at, namespace, key) catch |err| {
++                    b.free();
++                    try peer.send("tf-snapshot-load-fail");
++                    refused(err);
++                    continue;
++                };
++                kept.put(gpa, id, b) catch |err| {
++                    b.free();
++                    try peer.send("tf-snapshot-load-fail");
++                    refused(err);
++                    continue;
++                };
++                try peer.send("tf-snapshot-load-ok");
++            },
++            .snap_forget => {
++                const namespace = try r.int(u64);
++                const key = try r.int(u64);
++                const at: usize = @intCast(try r.int(u64));
++                m.snapDelete(at, namespace, key) catch |err| {
++                    try peer.send("tf-snapshot-forget-fail");
++                    refused(err);
++                    continue;
++                };
++                try peer.send("tf-snapshot-forget-ok");
++            },
+             .rdma_idle => {
+                 try m.ctx.synchronize();
+                 try peer.send(idle_ready);
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index c6101bd..0bf173c 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -13,6 +13,7 @@ const weights = @import("weights.zig");
+ const prompt = @import("prompt.zig");
+ const prompt2d = @import("prompt2d.zig");
+ const round = @import("round.zig");
++const snapshot_store = @import("snapshot_store.zig");
+ const sampling = @import("sampling.zig");
+ const draft = @import("draft.zig");
+ const engram = @import("engram.zig");
+@@ -104,7 +105,7 @@ pub const Model = struct {
+     streams: usize, // the pool's streams (Options.streams)
+     round_ms: []const f64, // the lane core's round costs by rows (Options.round_ms, else draft.round_ms)
+     pool_cap: usize,
+-    ctx_cap: usize, // a stream's extent at most (Options.context, else the pool)
++    ctx_cap: usize, // the logical context limit from Options.context and Options.pool
+     cache_dir: std.Io.Dir,
+     cache_file: std.Io.File,
+     ix: rank_cache.Index,
+@@ -212,8 +213,11 @@ pub const Model = struct {
+         if (std.c.getenv("TF_EXL3_L2_RATE_GBPS")) |v| ops_mod.l2_rate_gbps = std.fmt.parseFloat(f64, std.mem.span(v)) catch ops_mod.l2_rate_gbps;
+         m.round_ms = o.round_ms orelse &draft.round_ms;
+         if (m.round_ms.len == 0) return error.BadRoundMs;
+-        m.pool_cap = o.pool;
+         m.ctx_cap = if (o.context != 0) @min(o.context, o.pool) else o.pool;
++        const extent_guard = @as(usize, o.round_rows) + 2;
++        // Keep decode guard rows outside the advertised positions. Each live extent can cross one extra chunk.
++        m.pool_cap = std.mem.alignForward(usize, o.pool, chunk_rows) +
++            o.streams * std.mem.alignForward(usize, extent_guard, chunk_rows);
+         m.fill_slot = 0;
+         m.prof = false;
+         m.timer = null;
+@@ -382,7 +386,7 @@ pub const Model = struct {
+         if (m.par) |*x| m.eng.par = x;
+         if (m.mxk) |*x| m.eng.mx = x;
+         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.ctx_cap); // a stream's keys at most
+-        m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
++        m.caches = try prompt.Caches.init(&m.eng, &m.arena, m.pool_cap, m.streams);
+         m.blas = try cublas.Blas.open(m.stream, m.ch.blas_ws);
+         errdefer m.blas.close();
+         m.eng.blas = &m.blas;
+@@ -687,6 +691,193 @@ pub const Model = struct {
+         }
+     }
+ 
++    /// Bytes in the compressed KV extent for positions [base, base + at).
++    pub fn snapExtentBytes(m: *const Model, at: usize) !usize {
++        const c = m.eng.c;
++        var total: usize = 0;
++        for (m.eng.w.layers, 0..) |lay, i| {
++            _ = i;
++            if (lay.comp_wkv == null) continue;
++            const ratio: usize = lay.ratio;
++            if (at % ratio != 0) return error.BadView;
++            const rows = at / ratio;
++            total += rows * (c.head_dim / 2 + c.head_dim / 16);
++            if (lay.idx_wk != null) total += rows * (c.index_head_dim / 2 + c.index_head_dim / 32);
++        }
++        return total;
++    }
++
++    const BlockWriter = struct {
++        m: *Model,
++        port: u16,
++        namespace: u64,
++        key: u64,
++        rank: u32,
++        kind: snapshot_store.Kind,
++        bytes: []u8,
++        used: usize = 0,
++        offset: u64 = 0,
++
++        fn flush(w: *BlockWriter) !void {
++            if (w.used == 0) return;
++            try snapshot_store.put(w.port, w.namespace, w.key, w.rank, w.kind, w.offset, w.bytes[0..w.used]);
++            w.offset += @intCast(w.used);
++            w.used = 0;
++        }
++
++        fn span(w: *BlockWriter, source: u64, length: usize) !void {
++            var copied: usize = 0;
++            while (copied < length) {
++                if (w.used == w.bytes.len) try w.flush();
++                const n = @min(length - copied, w.bytes.len - w.used);
++                try w.m.downloadHost(source + @as(u64, @intCast(copied)), w.bytes[w.used..][0..n]);
++                w.used += n;
++                copied += n;
++            }
++        }
++
++        fn finish(w: *BlockWriter) !u64 {
++            try w.flush();
++            try snapshot_store.commit(w.port, w.namespace, w.key, w.rank, w.kind, w.offset);
++            return w.offset;
++        }
++    };
++
++    const BlockReader = struct {
++        m: *Model,
++        port: u16,
++        namespace: u64,
++        key: u64,
++        rank: u32,
++        kind: snapshot_store.Kind,
++        total: u64,
++        bytes: []u8,
++        loaded: u64 = std.math.maxInt(u64),
++        loaded_len: usize = 0,
++        position: u64 = 0,
++
++        fn span(r: *BlockReader, destination: u64, length: usize) !void {
++            var copied: usize = 0;
++            while (copied < length) {
++                const block = (r.position / snapshot_store.BLOCK) * snapshot_store.BLOCK;
++                if (r.loaded != block) {
++                    const left = r.total -| block;
++                    r.loaded_len = @intCast(@min(@as(u64, snapshot_store.BLOCK), left));
++                    if (r.loaded_len == 0) return error.MooncakeSizeMismatch;
++                    try snapshot_store.get(r.port, r.namespace, r.key, r.rank, r.kind, block, r.bytes[0..r.loaded_len]);
++                    r.loaded = block;
++                }
++                const within: usize = @intCast(r.position - r.loaded);
++                const n = @min(length - copied, r.loaded_len - within);
++                try r.m.uploadDevice(destination + @as(u64, @intCast(copied)), r.bytes[within..][0..n]);
++                r.position += @intCast(n);
++                copied += n;
++            }
++        }
++    };
++
++    fn downloadHost(m: *const Model, source: u64, out: []u8) !void {
++        try m.ctx.d.check(m.ctx.d.api.cuMemcpyDtoH_v2(out.ptr, source, out.len), "cuMemcpyDtoH");
++    }
++
++    fn uploadDevice(m: *const Model, destination: u64, bytes: []const u8) !void {
++        try m.ctx.d.check(m.ctx.d.api.cuMemcpyHtoD_v2(destination, bytes.ptr, bytes.len), "cuMemcpyHtoD");
++    }
++
++    /// Lay out full positional tiles before the tail. Extending a previous cut preserves all bytes in completed tiles.
++    fn extentSpans(m: *Model, base: usize, at: usize, transfer: anytype) !void {
++        const c = m.eng.c;
++        const tile = 4 * chunk_rows;
++        var start: usize = 0;
++        while (start < at) : (start += tile) {
++            const length = @min(tile, at - start);
++            for (m.eng.w.layers, 0..) |lay, i| {
++                if (lay.comp_wkv == null) continue;
++                const ratio: usize = lay.ratio;
++                if ((base + start) % ratio != 0 or length % ratio != 0) return error.BadView;
++                const rows = length / ratio;
++                const offset = (base + start) / ratio;
++                try transfer.span(m.caches.comp_codes[i] + offset * (c.head_dim / 2), rows * (c.head_dim / 2));
++                try transfer.span(m.caches.comp_scales[i] + offset * (c.head_dim / 16), rows * (c.head_dim / 16));
++                if (lay.idx_wk != null) {
++                    try transfer.span(m.caches.idx_codes[i] + offset * (c.index_head_dim / 2), rows * (c.index_head_dim / 2));
++                    try transfer.span(m.caches.idx_scales[i] + offset * (c.index_head_dim / 32), rows * (c.index_head_dim / 32));
++                }
++            }
++        }
++    }
++
++    fn persistExtent(m: *Model, base: usize, at: usize, port: u16, namespace: u64, key: u64) !u64 {
++        const block = try m.gpa.alloc(u8, snapshot_store.BLOCK);
++        defer m.gpa.free(block);
++        var writer: BlockWriter = .{ .m = m, .port = port, .namespace = namespace, .key = key, .rank = m.rank, .kind = .extent, .bytes = block };
++        try m.extentSpans(base, at, &writer);
++        return writer.finish();
++    }
++
++    fn loadExtent(m: *Model, base: usize, at: usize, port: u16, namespace: u64, key: u64) !void {
++        const block = try m.gpa.alloc(u8, snapshot_store.BLOCK);
++        defer m.gpa.free(block);
++        const total = try m.snapExtentBytes(at);
++        var reader: BlockReader = .{ .m = m, .port = port, .namespace = namespace, .key = key, .rank = m.rank, .kind = .extent, .total = total, .bytes = block };
++        try m.extentSpans(base, at, &reader);
++        if (reader.position != total) return error.MooncakeSizeMismatch;
++    }
++
++    /// Persist one complete DSV41 state. The extent and the slot-local state are committed separately, then the caller
++    /// publishes the four-rank manifest only after every rank has acknowledged both commits.
++    pub fn snapPersist(m: *Model, buf: cuda.DeviceBuffer, base: usize, at: usize, namespace: u64, key: u64) !struct { state: u64, extent: u64 } {
++        const began = m.now();
++        const port_ = try snapshot_store.port();
++        try m.stream.synchronize();
++        const block = try m.gpa.alloc(u8, snapshot_store.BLOCK);
++        defer m.gpa.free(block);
++        var offset: usize = 0;
++        while (offset < buf.len) {
++            const n = @min(snapshot_store.BLOCK, buf.len - offset);
++            const temporary = block[0..n];
++            try buf.download(offset, temporary);
++            try snapshot_store.put(port_, namespace, key, m.rank, .state, @intCast(offset), temporary);
++            offset += n;
++        }
++        try snapshot_store.commit(port_, namespace, key, m.rank, .state, @intCast(buf.len));
++        const extent = try m.persistExtent(base, at, port_, namespace, key);
++        std.log.info("dsv41: Mooncake write rank={d} key={x} tokens={d} state={d} extent={d} time_ms={d}", .{
++            m.rank, key, at, buf.len, extent, (m.now() - began) / std.time.ns_per_ms,
++        });
++        return .{ .state = buf.len, .extent = extent };
++    }
++
++    pub fn snapLoadState(m: *Model, buf: cuda.DeviceBuffer, at: usize, namespace: u64, key: u64) !void {
++        _ = at;
++        const port_ = try snapshot_store.port();
++        const block = try m.gpa.alloc(u8, snapshot_store.BLOCK);
++        defer m.gpa.free(block);
++        var offset: usize = 0;
++        while (offset < buf.len) {
++            const n = @min(snapshot_store.BLOCK, buf.len - offset);
++            try snapshot_store.get(port_, namespace, key, m.rank, .state, offset, block[0..n]);
++            try buf.upload(offset, block[0..n]);
++            offset += n;
++        }
++    }
++
++    pub fn snapLoadExtent(m: *Model, base: usize, at: usize, namespace: u64, key: u64) !void {
++        const began = m.now();
++        const port_ = try snapshot_store.port();
++        try m.loadExtent(base, at, port_, namespace, key);
++        std.log.info("dsv41: Mooncake restore extent rank={d} key={x} tokens={d} bytes={d} time_ms={d}", .{
++            m.rank, key, at, try m.snapExtentBytes(at), (m.now() - began) / std.time.ns_per_ms,
++        });
++    }
++
++    pub fn snapDelete(m: *Model, at: usize, namespace: u64, key: u64) !void {
++        const port_ = try snapshot_store.port();
++        const extent = try m.snapExtentBytes(at);
++        try snapshot_store.remove(port_, namespace, key, m.rank, .state, @intCast(m.snapBytes()));
++        try snapshot_store.remove(port_, namespace, key, m.rank, .extent, @intCast(extent));
++    }
++
+     /// The compressed rows of positions [0, at) of the extent at `from` copied into the extent at `to` (a kept prompt
+     /// resumed in another extent while a live stream holds its own), in the stream's order: every kv-source layer's
+     /// codes and scales and its index keys, the rows view() places at those positions.
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index b88ae94..7ae4288 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -35,6 +35,7 @@
+ //! other nodes; TF_RDMA_DEVICES (and TF_DS_RDMA_KERNELS: rdma_gather.cu's fatbin, unset: the embedded one) put its
+ //! decode-size exchanges on the RDMA rings, as the four-node Python lane's TF_RDMA_DEVICES does.
+ const std = @import("std");
++const api = @import("engine_api");
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+ const model = @import("model.zig");
+@@ -43,6 +44,7 @@ const round = @import("round.zig");
+ const link = @import("link.zig");
+ const rank_cache = @import("rank_cache.zig");
+ const vision_mod = @import("vision.zig");
++const snapshot_store = @import("snapshot_store.zig");
+ 
+ pub const model_type = "deepseek_v41";
+ pub const formats: []const []const u8 = &.{"exl3-mul1"};
+@@ -54,7 +56,13 @@ pub const prompt_rows: u32 = 2048;
+ /// The served lane's reasoning effort numbers (text.zig): the server passes each name and the template hears its number.
+ pub const efforts = @import("text.zig").efforts;
+ 
+-pub const Options = struct { context: usize, drafts: bool, segments: usize = 1 };
++pub const Options = struct {
++    context: usize,
++    drafts: bool,
++    segments: usize = 1,
++    learn: ?[]const u8 = null,
++    learn_cap: u64 = 0,
++};
+ 
+ /// A lone drafted stream's own driver: decodes it until it finishes (false) or `yield` hands it over (true).
+ pub const LoneRun = *const fn (ctx: *anyopaque, s: *lanes.Stream, hooks: *anyopaque, committed: *const fn (*anyopaque) void, yield: *const fn (*anyopaque) bool) anyerror!bool;
+@@ -71,6 +79,8 @@ pub const Loaded = struct {
+     lone: ?LoneRun = null,
+     /// Kept prompt states for the host's prompt cache (core/prompt_cache Snapshots: `ptr` and its functions).
+     snaps: ?Snaps = null,
++    /// The on-disk prompt imprint attached by the generic CUDA host when --learn is enabled.
++    learned: ?*api.prompt_imprint.Imprint = null,
+     /// Images in requests (the server renders their placeholders; the tower runs on this rank).
+     vision: ?lanes.stream.Vision = null,
+ };
+@@ -81,6 +91,10 @@ pub const Snaps = struct {
+     save: *const fn (*anyopaque, ?*anyopaque, u32) anyerror!*anyopaque,
+     restore: *const fn (*anyopaque, ?*anyopaque, *anyopaque) anyerror!void,
+     drop: *const fn (*anyopaque, *anyopaque) void,
++    disk_bytes: ?*const fn (*anyopaque, u32) u64 = null,
++    write: ?*const fn (*anyopaque, *anyopaque, [:0]const u8, u64) anyerror!void = null,
++    read: ?*const fn (*anyopaque, [:0]const u8, u64, u32) anyerror!*anyopaque = null,
++    forget: ?*const fn (*anyopaque, [:0]const u8, u64) void = null,
+ };
+ 
+ /// The rank's model and the backend over it (what `open` hands the server, freed by `deinit`).
+@@ -89,6 +103,7 @@ const State = struct {
+     m: *model.Model,
+     lanes: lanes_mod.Lanes,
+     vision: ?*vision_mod.Vision = null,
++    learned: ?api.prompt_imprint.Imprint = null,
+ };
+ 
+ fn getenv(name: [:0]const u8) ?[]const u8 {
+@@ -115,6 +130,34 @@ pub fn weightBytes(io: std.Io, dir: []const u8) u64 {
+     return st.size;
+ }
+ 
++/// The learned-state identity includes the checkpoint location, kernel set and the layout that determines snapshot bytes.
++/// All ranks use the same values, so their per-rank objects share one imprint index.
++fn learnedStates(gpa: std.mem.Allocator, m: *const model.Model, root: []const u8, cap: u64, dir: []const u8, kernels: []const u8, window: usize) !api.prompt_imprint.Imprint {
++    var h = std.hash.Wyhash.init(0x4453563431);
++    h.update(dir);
++    h.update(kernels);
++    for ([_]u64{
++        snapshot_store.namespace(dir),
++        snapshot_store.VERSION,
++        @intCast(window),
++        @intCast(m.pool_cap),
++        @intCast(m.ctx_cap),
++        @intCast(m.world),
++        @intCast(m.eng.round_rows),
++        @intFromEnum(m.cfg.format),
++        @intFromBool(m.cfg.nvfp4),
++        @intCast(m.cfg.layers),
++        @intCast(m.cfg.hidden),
++        @intCast(m.cfg.head_dim),
++        @intCast(m.cfg.window),
++        @intCast(m.cfg.experts),
++    }) |value| h.update(std.mem.asBytes(&value));
++    const identity = h.final();
++    const imprint = try api.prompt_imprint.Imprint.open(gpa, root, identity, cap);
++    std.log.info("dsv41: learned prompt states in {s} ({d} known, {d} of {d} MiB)", .{ imprint.dir, imprint.metas.items.len, imprint.total() >> 20, cap >> 20 });
++    return imprint;
++}
++
+ /// Loads rank 0 and links rank 1 (which must start against TF_TP_MASTER:TF_TP_PORT); the pool holds TF_DS_WINDOW
+ /// positions (else `o.context`), a stream at most `o.context`. Needs `ctx` current.
+ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: []const u8, o: Options) !Loaded {
+@@ -135,6 +178,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     const st = try gpa.create(State);
+     errdefer gpa.destroy(st);
+     st.gpa = gpa;
++    st.learned = null;
+     st.m = try model.Model.open(gpa, io, ctx, .{
+         .model_dir = dir,
+         .cache_dir = getenv("TF_DS_RANK_CACHE") orelse return error.NoRankCache,
+@@ -171,17 +215,31 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     if (st.m.cfg.vision) st.vision = try vision_mod.Vision.open(gpa, io, st.m, dir, getenv("TF_DS_KIT").?);
+     errdefer if (st.vision) |v| v.close();
+     st.lanes.vision = st.vision;
++    if (o.learn) |root| st.learned = try learnedStates(gpa, st.m, root, o.learn_cap, dir, kernels, window);
++    errdefer if (st.learned) |*imprint| imprint.deinit();
+     // the pool is the model's (preallocated): a stream takes no device memory of its own
+     const L = lanes_mod.Lanes;
+-    const snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn };
++    const snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn,
++        .disk_bytes = L.diskBytesFn, .write = L.snapWriteFn, .read = L.snapReadFn, .forget = L.snapForgetFn };
+     try st.lanes.idleRdma(); // park even before the first API request
+-    return .{ .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.eng.round_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .vision = if (st.vision) |v| v.hook() else null };
++    return .{
++        .backend = st.lanes.backend(),
++        .facts = st.lanes.facts(),
++        .rows = @intCast(st.m.eng.round_rows),
++        .stream_bytes = 0,
++        .ctx = st,
++        .deinit = deinitFn,
++        .snaps = snaps,
++        .learned = if (st.learned) |*imprint| imprint else null,
++        .vision = if (st.vision) |v| v.hook() else null,
++    };
+ }
+ 
+ fn deinitFn(ptr: *anyopaque) void {
+     const st: *State = @ptrCast(@alignCast(ptr));
+     st.lanes.deinit(); // rank 1 hears done
+     if (st.vision) |v| v.close();
++    if (st.learned) |*imprint| imprint.deinit();
+     st.m.close();
+     st.gpa.destroy(st);
+ }
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index 4e8e44e..c77abd5 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -1517,6 +1517,7 @@ pub const EngramHost = struct {
+     wk_thread: ?std.Thread = null,
+     wk_seq: []const i32 = &.{}, // the prompt it reads (its whole ids)
+     wk_start: usize = 0, // its first chunk's start
++    wk_inflight: usize = 2, // chunks that may hold a staging slot per layer
+     use_rows: ?[]u16 = null, // engramApply's rows when the worker read them
+     use_stage: ?*engram_rows.Stage = null, // its records instead with packed shards (engramWorkerStage)
+ 
+@@ -1623,7 +1624,7 @@ pub fn engramWorker(eh: *EngramHost, c: *const Config, seq: []const i32, start:
+     while (at < seq.len) : (ci += 1) {
+         const n = @min(chunk, seq.len - at);
+         for (0..nl) |j| {
+-            while (ci >= eh.wk_used[j].load(.acquire) + 2) {
++            while (ci >= eh.wk_used[j].load(.acquire) + eh.wk_inflight) {
+                 if (eh.wk_stop.load(.acquire)) return;
+                 std.Thread.yield() catch {};
+             }
+@@ -1664,6 +1665,9 @@ pub fn engramWorkerStart(eh: *EngramHost, c: *const Config, seq: []const i32, st
+     eh.wk_err = null;
+     eh.wk_seq = seq;
+     eh.wk_start = start;
++    if (std.c.getenv("TF_DS_ENGRAM_READ_AHEAD")) |value| {
++        eh.wk_inflight = if (std.mem.eql(u8, std.mem.span(value), "0")) 1 else 2;
++    }
+     eh.wk_thread = try std.Thread.spawn(.{}, engramWorker, .{ eh, c, seq, start, chunk });
+ }
+ 
+diff --git a/zig/src/families/dsv41/snapshot_store.zig b/zig/src/families/dsv41/snapshot_store.zig
+new file mode 100644
+index 0000000..d1e0608
+--- /dev/null
++++ b/zig/src/families/dsv41/snapshot_store.zig
+@@ -0,0 +1,281 @@
++//! Stable, rank-local snapshot objects backed by the Mooncake bridge.
++const std = @import("std");
++const c = std.c;
++
++pub const BLOCK: usize = 4 << 20;
++pub const Kind = enum(u32) { state = 1, extent = 2 };
++
++const HEADER_BYTES = 41;
++const MANIFEST_BYTES = 64;
++const MAGIC: u64 = 0x32564b414d464454; // "TFDMK V2" in little-endian bytes
++pub const VERSION: u32 = 2;
++
++pub const Manifest = struct {
++    namespace: u64,
++    key: u64,
++    at: u64,
++    state_bytes: u64,
++    extent_bytes: u64,
++    world: u32,
++};
++
++pub fn port() !u16 {
++    const text = c.getenv("TF_DS_MOONCAKE_PORT") orelse return error.MooncakeDisabled;
++    const value = std.mem.span(text);
++    if (value.len == 0) return error.MooncakeDisabled;
++    return std.fmt.parseInt(u16, value, 10) catch error.BadMooncakePort;
++}
++
++pub fn namespace(dir: []const u8) u64 {
++    return std.hash.Wyhash.hash(0x54464d43, dir);
++}
++
++fn socket() !c.fd_t {
++    const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
++    if (fd < 0) return error.MooncakeSocket;
++    const one: c_int = 1;
++    _ = c.setsockopt(fd, c.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one), @sizeOf(c_int));
++    var timeout = c.timeval{ .sec = 60, .usec = 0 };
++    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.RCVTIMEO, std.mem.asBytes(&timeout), @sizeOf(@TypeOf(timeout)));
++    _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.SNDTIMEO, std.mem.asBytes(&timeout), @sizeOf(@TypeOf(timeout)));
++    return fd;
++}
++
++fn close(fd: c.fd_t) void {
++    _ = c.close(fd);
++}
++
++fn writeAll(fd: c.fd_t, bytes: []const u8, comptime network: bool) !void {
++    var done: usize = 0;
++    while (done < bytes.len) {
++        const n = if (network)
++            c.send(fd, bytes.ptr + done, bytes.len - done, c.MSG.NOSIGNAL)
++        else
++            c.write(fd, bytes.ptr + done, bytes.len - done);
++        if (n <= 0) {
++            if (n < 0 and c.errno(n) == .INTR) continue;
++            return if (network) error.MooncakePeerDown else error.ManifestIo;
++        }
++        done += @intCast(n);
++    }
++}
++
++fn readAll(fd: c.fd_t, bytes: []u8, comptime network: bool) !void {
++    var done: usize = 0;
++    while (done < bytes.len) {
++        const n = if (network)
++            c.recv(fd, bytes.ptr + done, bytes.len - done, 0)
++        else
++            c.read(fd, bytes.ptr + done, bytes.len - done);
++        if (n <= 0) {
++            if (n < 0 and c.errno(n) == .INTR) continue;
++            return if (network) error.MooncakePeerDown else error.ManifestIo;
++        }
++        done += @intCast(n);
++    }
++}
++
++fn putU32(buf: []u8, at: *usize, value: u32) void {
++    var bytes: [4]u8 = undefined;
++    std.mem.writeInt(u32, &bytes, value, .little);
++    @memcpy(buf[at.*..][0..4], &bytes);
++    at.* += 4;
++}
++
++fn putU64(buf: []u8, at: *usize, value: u64) void {
++    var bytes: [8]u8 = undefined;
++    std.mem.writeInt(u64, &bytes, value, .little);
++    @memcpy(buf[at.*..][0..8], &bytes);
++    at.* += 8;
++}
++
++fn getU32(buf: []const u8, at: *usize) u32 {
++    const value = std.mem.readInt(u32, buf[at.*..][0..4], .little);
++    at.* += 4;
++    return value;
++}
++
++fn getU64(buf: []const u8, at: *usize) u64 {
++    const value = std.mem.readInt(u64, buf[at.*..][0..8], .little);
++    at.* += 8;
++    return value;
++}
++
++fn connect(port_: u16) !c.fd_t {
++    const fd = try socket();
++    errdefer close(fd);
++    var address: c.sockaddr.in = .{
++        .port = std.mem.nativeToBig(u16, port_),
++        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
++    };
++    if (c.connect(fd, @ptrCast(&address), @sizeOf(c.sockaddr.in)) != 0) return error.MooncakeConnect;
++    return fd;
++}
++
++fn header(op: u8, ns: u64, key: u64, offset: u64, rank: u32, kind: Kind, length: u64) [HEADER_BYTES]u8 {
++    var out: [HEADER_BYTES]u8 = undefined;
++    var at: usize = 0;
++    out[at] = op;
++    at += 1;
++    putU64(&out, &at, ns);
++    putU64(&out, &at, key);
++    putU64(&out, &at, offset);
++    putU32(&out, &at, rank);
++    putU32(&out, &at, @intFromEnum(kind));
++    putU64(&out, &at, length);
++    return out;
++}
++
++fn checkAck(fd: c.fd_t) !void {
++    var ack: [1]u8 = undefined;
++    try readAll(fd, &ack, true);
++    if (ack[0] != 1) return error.MooncakeRejected;
++}
++
++pub fn put(port_: u16, ns: u64, key: u64, rank: u32, kind: Kind, offset: u64, bytes: []const u8) !void {
++    const fd = try connect(port_);
++    defer close(fd);
++    const h = header(4, ns, key, offset, rank, kind, bytes.len);
++    try writeAll(fd, &h, true);
++    try writeAll(fd, bytes, true);
++    try checkAck(fd);
++}
++
++pub fn get(port_: u16, ns: u64, key: u64, rank: u32, kind: Kind, offset: u64, bytes: []u8) !void {
++    const fd = try connect(port_);
++    defer close(fd);
++    const h = header(5, ns, key, offset, rank, kind, bytes.len);
++    try writeAll(fd, &h, true);
++    try checkAck(fd);
++    var size: [8]u8 = undefined;
++    try readAll(fd, &size, true);
++    const got = std.mem.readInt(u64, &size, .little);
++    if (got != bytes.len) return error.MooncakeSizeMismatch;
++    try readAll(fd, bytes, true);
++}
++
++pub fn commit(port_: u16, ns: u64, key: u64, rank: u32, kind: Kind, total: u64) !void {
++    const fd = try connect(port_);
++    defer close(fd);
++    const h = header(7, ns, key, 0, rank, kind, total);
++    try writeAll(fd, &h, true);
++    try checkAck(fd);
++}
++
++pub fn remove(port_: u16, ns: u64, key: u64, rank: u32, kind: Kind, total: u64) !void {
++    const fd = try connect(port_);
++    defer close(fd);
++    const h = header(6, ns, key, 0, rank, kind, total);
++    try writeAll(fd, &h, true);
++    try checkAck(fd);
++}
++
++fn manifestPath(buf: []u8, dir: [:0]const u8, key: u64) ![:0]u8 {
++    return std.fmt.bufPrintSentinel(buf, "{s}/tf-dsv41-{x:0>16}.manifest", .{ dir, key }, 0);
++}
++
++fn writeWord(out: []u8, at: *usize, value: u64) void {
++    putU64(out, at, value);
++}
++
++fn writeManifestBytes(manifest: Manifest) [MANIFEST_BYTES]u8 {
++    var out: [MANIFEST_BYTES]u8 = @splat(0);
++    var at: usize = 0;
++    writeWord(&out, &at, MAGIC);
++    putU32(&out, &at, VERSION);
++    putU32(&out, &at, manifest.world);
++    writeWord(&out, &at, manifest.namespace);
++    writeWord(&out, &at, manifest.key);
++    writeWord(&out, &at, manifest.at);
++    writeWord(&out, &at, manifest.state_bytes);
++    writeWord(&out, &at, manifest.extent_bytes);
++    return out;
++}
++
++pub fn writeManifest(dir: [:0]const u8, manifest: Manifest) !void {
++    var path: [1400]u8 = undefined;
++    var temp: [1400]u8 = undefined;
++    const final = try manifestPath(&path, dir, manifest.key);
++    const partial = try std.fmt.bufPrintSentinel(&temp, "{s}/tf-dsv41-{x:0>16}.manifest.part", .{ dir, manifest.key }, 0);
++    const fd = c.open(partial, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c.mode_t, 0o600));
++    if (fd < 0) return error.ManifestOpen;
++    const bytes = writeManifestBytes(manifest);
++    writeAll(fd, &bytes, false) catch |err| {
++        close(fd);
++        _ = c.unlink(partial);
++        return err;
++    };
++    if (c.fsync(fd) != 0) {
++        close(fd);
++        _ = c.unlink(partial);
++        return error.ManifestSync;
++    }
++    close(fd);
++    if (c.rename(partial, final) != 0) {
++        _ = c.unlink(partial);
++        return error.ManifestRename;
++    }
++    const dir_fd = c.open(dir, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, @as(c.mode_t, 0));
++    if (dir_fd < 0) return error.ManifestOpen;
++    defer close(dir_fd);
++    if (c.fsync(dir_fd) != 0) return error.ManifestSync;
++}
++
++pub fn readManifest(dir: [:0]const u8, key: u64) !Manifest {
++    var path: [1400]u8 = undefined;
++    const final = try manifestPath(&path, dir, key);
++    const fd = c.open(final, .{ .ACCMODE = .RDONLY }, @as(c.mode_t, 0));
++    if (fd < 0) return error.ManifestMissing;
++    defer close(fd);
++    var bytes: [MANIFEST_BYTES]u8 = undefined;
++    try readAll(fd, &bytes, false);
++    var at: usize = 0;
++    if (getU64(&bytes, &at) != MAGIC) return error.ManifestVersion;
++    if (getU32(&bytes, &at) != VERSION) return error.ManifestVersion;
++    const manifest: Manifest = .{
++        .world = getU32(&bytes, &at),
++        .namespace = getU64(&bytes, &at),
++        .key = getU64(&bytes, &at),
++        .at = getU64(&bytes, &at),
++        .state_bytes = getU64(&bytes, &at),
++        .extent_bytes = getU64(&bytes, &at),
++    };
++    if (manifest.key != key) return error.ManifestKey;
++    return manifest;
++}
++
++pub fn forgetManifest(dir: [:0]const u8, key: u64) void {
++    var path: [1400]u8 = undefined;
++    const final = manifestPath(&path, dir, key) catch return;
++    _ = c.unlink(final);
++}
++
++test "manifest bytes round trip" {
++    const original: Manifest = .{ .namespace = 11, .key = 22, .at = 33, .state_bytes = 44, .extent_bytes = 55, .world = 4 };
++    const bytes = writeManifestBytes(original);
++    var at: usize = 0;
++    try std.testing.expectEqual(MAGIC, getU64(&bytes, &at));
++    try std.testing.expectEqual(VERSION, getU32(&bytes, &at));
++    try std.testing.expectEqual(original.world, getU32(&bytes, &at));
++    try std.testing.expectEqual(original.namespace, getU64(&bytes, &at));
++    try std.testing.expectEqual(original.key, getU64(&bytes, &at));
++    try std.testing.expectEqual(original.at, getU64(&bytes, &at));
++    try std.testing.expectEqual(original.state_bytes, getU64(&bytes, &at));
++    try std.testing.expectEqual(original.extent_bytes, getU64(&bytes, &at));
++}
++
++test "manifest survives close and can be removed" {
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var dir_buf: [1400]u8 = undefined;
++    const length = try tmp.dir.realPath(io, &dir_buf);
++    dir_buf[length] = 0;
++    const dir = dir_buf[0..length :0];
++    const manifest: Manifest = .{ .namespace = 11, .key = 22, .at = 33, .state_bytes = 44, .extent_bytes = 55, .world = 4 };
++    try std.testing.expectError(error.ManifestMissing, readManifest(dir, manifest.key));
++    try writeManifest(dir, manifest);
++    try std.testing.expectEqualDeep(manifest, try readManifest(dir, manifest.key));
++    forgetManifest(dir, manifest.key);
++    try std.testing.expectError(error.ManifestMissing, readManifest(dir, manifest.key));
++}
+diff --git a/zig/src/families/nemotron/cuda_native.zig b/zig/src/families/nemotron/cuda_native.zig
+index 925a0c3..97257fb 100644
+--- a/zig/src/families/nemotron/cuda_native.zig
++++ b/zig/src/families/nemotron/cuda_native.zig
+@@ -14,7 +14,13 @@ pub const default_context: i64 = engine.default_context;
+ pub const max_segments: u32 = @import("cuda_segments.zig").MAX;
+ pub const prompt_rows: u32 = state.prefill_rows;
+ 
+-pub const Options = struct { context: usize, drafts: bool, segments: usize = 1 };
++pub const Options = struct {
++    context: usize,
++    drafts: bool,
++    segments: usize = 1,
++    learn: ?[]const u8 = null,
++    learn_cap: u64 = 0,
++};
+ 
+ /// A lone drafted stream's own driver: decodes it until it finishes (false) or `yield` hands it over (true).
+ pub const LoneRun = *const fn (ctx: *anyopaque, s: *lanes.Stream, hooks: *anyopaque, committed: *const fn (*anyopaque) void, yield: *const fn (*anyopaque) bool) anyerror!bool;
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 17a3ed7..f2f595c 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -157,6 +157,8 @@ const Host = struct {
+     lone: ?LoneRun = null, // the family's driver for a lone drafted stream, called with `family`
+     cache: ?api.prompt_cache.Store = null, // kept prompt states, when the family keeps them
+     snap_vt: api.prompt_cache.Snapshots.VTable = undefined,
++    offload_idle_seconds: u32 = 0,
++    prefill_quantum_chunks: u8 = 1,
+ 
+     fn close(p: *anyopaque) void {
+         const h: *Host = @ptrCast(@alignCast(p));
+@@ -194,6 +196,8 @@ const Host = struct {
+         h.host = api.LaneHost.init(h.gpa, io, &h.core, info);
+         h.host.memory = if (h.gpu != null) .{ .read = readMemory } else null;
+         h.host.explain = explain;
++        h.host.offload_idle_seconds = h.offload_idle_seconds;
++        h.host.prefill_quantum_chunks = h.prefill_quantum_chunks;
+         if (h.cache) |*store| h.host.cache = store;
+         if (h.lone != null) h.host.lone = .{ .ctx = h, .run = loneRun, .sampled = true };
+         try h.host.start();
+@@ -363,7 +367,13 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
+         problem.* = try std.fmt.allocPrint(a, "the checkpoint's {d:.1} GiB of weights do not fit the {d:.1} GiB the CUDA memory budget grants ({d:.1} GiB free less a {d:.1} GiB reserve{s}); free device memory or adjust TENSORFOLD_MEMORY_RESERVE_GIB / TENSORFOLD_CUDA_MEMORY_LIMIT_GB", .{ toGib(weights), toGib(before.room(held0)), toGib(before.free), toGib(before.reserve), if (before.limit != null) ", under TENSORFOLD_CUDA_MEMORY_LIMIT_GB" else "" });
+         return null;
+     }
+-    const loaded = F.open(gpa, io, &g.ctx, o.dir, kernels, .{ .context = @intCast(window), .drafts = o.drafts, .segments = segments }) catch |e| {
++    const loaded = F.open(gpa, io, &g.ctx, o.dir, kernels, .{
++        .context = @intCast(window),
++        .drafts = o.drafts,
++        .segments = segments,
++        .learn = o.learn,
++        .learn_cap = @intFromFloat(o.learn_gib * gib),
++    }) catch |e| {
+         problem.* = try std.fmt.allocPrint(a, "the native CUDA engine cannot load {s} with kernels {s} ({s})", .{ o.dir, kernels, @errorName(e) });
+         return null;
+     };
+@@ -385,12 +395,34 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
+         capability, device, name, if (after.unified) ", memory shared with the host" else "", toGib(model), streams, if (streams == 1) "" else "s", toGib(loaded.stream_bytes), window, toGib(room), toGib(after.reserve), F.prompt_rows, if (segments > 1) try std.fmt.allocPrint(a, ", {d} staggered segments a call", .{segments}) else "",
+     });
+     errdefer gpa.free(h.startup);
++    // Two adjacent kernel chunks may be scheduled together for a DSV41-only A/B.
++    if (@hasField(@TypeOf(loaded), "learned")) {
++        if (std.c.getenv("TF_DS_PREFILL_QUANTUM_CHUNKS")) |value| {
++            h.prefill_quantum_chunks = std.fmt.parseInt(u8, std.mem.span(value), 10) catch return error.BadPrefillQuantum;
++            if (h.prefill_quantum_chunks < 1 or h.prefill_quantum_chunks > 2) return error.BadPrefillQuantum;
++        }
++    }
+     // a family that keeps prompt states (its snapshots) gets the prompt cache: states at its chunk ends
+     if (@hasField(@TypeOf(loaded), "snaps")) if (loaded.snaps) |sn| {
+         const want: u64 = @intFromFloat((o.prompt_cache_gib orelse 0.5) * gib);
+         if (want > 0) {
+-            h.snap_vt = .{ .bytes = sn.bytes, .save = sn.save, .restore = sn.restore, .drop = sn.drop };
+-            h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = sn.ptr, .vtable = &h.snap_vt }, .{}, want);
++            var idle_seconds: u32 = 0;
++            h.snap_vt = .{ .bytes = sn.bytes, .save = sn.save, .restore = sn.restore, .drop = sn.drop,
++                .disk_bytes = if (@hasField(@TypeOf(sn), "disk_bytes")) sn.disk_bytes else null,
++                .write = sn.write, .read = sn.read, .forget = sn.forget };
++            const fixed_chunk: u32 = if (@hasField(@TypeOf(loaded), "learned")) @intCast(F.prompt_rows) else 0;
++            h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = sn.ptr, .vtable = &h.snap_vt }, .{
++                .planned = true,
++                .fixed_chunk = fixed_chunk,
++            }, want);
++            if (@hasField(@TypeOf(loaded), "learned")) if (loaded.learned) |imprint| {
++                h.cache.?.imprint = imprint;
++                if (h.snap_vt.disk_bytes != null) if (std.c.getenv("TF_DS_MOONCAKE_IDLE_SECONDS")) |raw| {
++                    idle_seconds = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
++                    h.cache.?.idle_offload = idle_seconds > 0;
++                };
++            };
++            h.offload_idle_seconds = idle_seconds;
+         }
+     };
+     // the family cuts its own prompt grid from position 0, as `tensorfold run` does: prefill_step 0
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 80faee3..2606400 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -248,7 +248,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     release(srv, preparing); // a background request waits only while a foreground one prepares
+     preparing = false;
+     var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = if (prepared.response_channel == .structured_json) &.{} else input.tools, .token_ids = input.token_ids, .response_channel = prepared.response_channel };
+-    defer srv.noteRequest(prepared.prompt_len, box.cached orelse 0, gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds);
++    defer srv.noteRequest(prepared.prompt_len, box.cached orelse 0, gen.collected.items.len, box.stats, received, gen.first_ns, gen.last_ns);
+     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
+     const result: Failure!Reply = blk: {
+         if (sink != null and gen.tools.len > 0) gen.calls = tool_stream.Streamer.init(a, gen.tools) catch |e| break :blk e;
+@@ -568,10 +568,15 @@ const Generation = struct {
+             try runtime.put(a, "loop", .{ .object = loop_field });
+         }
+         const s = m.stats;
++        if (s.queue_seconds) |queued_s| try runtime.put(a, "lane_queue_seconds", .{ .float = queued_s });
+         const spec = try json.newObject(a);
+         try spec.put(a, "rounds", try json.intValue(a, s.rounds));
+         try spec.put(a, "drafted", try json.intValue(a, s.drafted));
+         try spec.put(a, "accepted", try json.intValue(a, s.accepted));
++        if (s.model_draft_rounds > 0) {
++            try spec.put(a, "model_draft_rounds", try json.intValue(a, s.model_draft_rounds));
++            try spec.put(a, "model_draft_accepted", try json.intValue(a, s.model_draft_accepted));
++        }
+         try spec.put(a, "acceptance_rate", .{ .float = if (s.drafted > 0) @as(f64, @floatFromInt(s.accepted)) / @as(f64, @floatFromInt(s.drafted)) else 0 });
+         try spec.put(a, "tokens_per_round", .{ .float = if (s.rounds > 0) @as(f64, @floatFromInt(g.collected.items.len)) / @as(f64, @floatFromInt(s.rounds)) else 0 });
+         if (m.telemetry.len > 0) if ((try json.parse(a, m.telemetry)) == .ok) try spec.put(a, "proposer", (try json.parse(a, m.telemetry)).ok);
+diff --git a/zig/src/server/metrics.zig b/zig/src/server/metrics.zig
+index b32f1fb..33cedbf 100644
+--- a/zig/src/server/metrics.zig
++++ b/zig/src/server/metrics.zig
+@@ -41,27 +41,33 @@ pub const Metrics = struct {
+     drafted: u64 = 0,
+     accepted: u64 = 0,
+     rounds: u64 = 0,
++    model_draft_rounds: u64 = 0,
++    model_draft_accepted: u64 = 0,
+     disconnects: u64 = 0,
+     latency: Histogram = .{},
+     ttft: Histogram = .{},
+     decode: Histogram = .{},
+     prefill: Histogram = .{},
++    queue: Histogram = .{},
+     tpot: TpotHistogram = .{},
+     requests: std.ArrayList(struct { key: []const u8, status: u16, count: u64 }) = .empty,
+ 
+-    pub fn note(m: *Metrics, io: std.Io, prompt: usize, cached: usize, generation: usize, drafted: u64, accepted: u64, rounds: u64, latency: f64, ttft: ?f64, decode: ?f64, prefill: ?f64, tpot: ?f64) void {
++    pub fn note(m: *Metrics, io: std.Io, prompt: usize, cached: usize, generation: usize, stats: api.Stats, latency: f64, ttft: ?f64, decode: ?f64, tpot: ?f64) void {
+         m.mutex.lockUncancelable(io);
+         defer m.mutex.unlock(io);
+         m.prompt += prompt;
+         m.cached += cached;
+         m.generation += generation;
+-        m.drafted += drafted;
+-        m.accepted += accepted;
+-        m.rounds += rounds;
++        m.drafted += stats.drafted;
++        m.accepted += stats.accepted;
++        m.rounds += stats.rounds;
++        m.model_draft_rounds += stats.model_draft_rounds;
++        m.model_draft_accepted += stats.model_draft_accepted;
+         m.latency.observe(latency);
+         if (ttft) |t| m.ttft.observe(t);
+         if (decode) |d| m.decode.observe(d);
+-        if (prefill) |p| m.prefill.observe(p);
++        if (stats.prefill_seconds) |p| m.prefill.observe(p);
++        if (stats.queue_seconds) |q| m.queue.observe(q);
+         if (tpot) |t| m.tpot.observe(t);
+     }
+ 
+@@ -112,6 +118,7 @@ pub const Metrics = struct {
+             for (requests) |r| try w.print("{s}requests_total{{key=\"{s}\",status=\"{d}\"}} {d}\n", .{ prefix, r.key, r.status, r.count });
+         }
+         try gauge(w, "requests_running", "gauge", "Requests in prefill or decode.", status.running);
++        if (status.decoding) |active| try gauge(w, "requests_decoding", "gauge", "Active requests that finished prefill.", active);
+         try gauge(w, "requests_waiting", "gauge", "Requests queued or held until a lane is free.", status.waiting);
+         try gauge(w, "generation_tokens_running", "gauge", "Generated tokens held by live streams.", status.generation_tokens);
+         try gauge(w, "prompt_tokens_total", "counter", "Prompt tokens of finished requests.", snap.prompt);
+@@ -128,6 +135,9 @@ pub const Metrics = struct {
+         try histogram(w, "request_decode_seconds", "Seconds a finished request spent decoding. Its sum over generation_tokens_total is the decode rate.", snap.decode);
+         try histogram(w, "request_time_per_output_token_seconds", "Seconds from the first generated token to the last, divided by the tokens less one.", snap.tpot);
+         try gauge(w, "decode_rounds_total", "counter", "Decode rounds used by finished requests.", snap.rounds);
++        try gauge(w, "model_draft_rounds_total", "counter", "Verification rounds with model-proposed draft tokens.", snap.model_draft_rounds);
++        try gauge(w, "model_draft_accepted_total", "counter", "Model-proposed draft tokens kept in verification rounds.", snap.model_draft_accepted);
++        try histogram(w, "lane_queue_seconds", "Seconds from lane enqueue to the last admission attempt.", snap.queue);
+         try histogram(w, "request_prefill_seconds", "Seconds a finished request's prompt pass took.", snap.prefill);
+         if (footprint()) |bytes| try gauge(w, "process_footprint_bytes", "gauge", "This process's physical footprint as the OS counts it, Metal buffers included; only where the platform reports one (macOS).", bytes);
+         if (engine.memory(false)) |mem| {
+@@ -217,8 +227,9 @@ test "edges and numbers" {
+ test "metrics record rounds prefill and per-token timing" {
+     const gpa = std.testing.allocator;
+     var m: Metrics = .{ .gpa = gpa };
+-    m.note(std.testing.io, 10, 0, 3, 0, 0, 2, 1.0, null, null, 0.25, m.tpotValue(1_000_000_000, 1_024_000_000, 3));
++    m.note(std.testing.io, 10, 0, 3, .{ .rounds = 2, .prefill_seconds = 0.25, .queue_seconds = 0.125 }, 1.0, null, null, m.tpotValue(1_000_000_000, 1_024_000_000, 3));
+     try std.testing.expectEqual(@as(u64, 2), m.rounds);
++    try std.testing.expectEqual(@as(f64, 0.125), m.queue.total);
+     try std.testing.expectEqual(@as(u64, 1), m.prefill.n);
+     try std.testing.expectEqual(@as(u64, 1), m.tpot.n);
+     try std.testing.expectEqual(@as(u64, 1), m.prefill.counts[3]);
+@@ -258,7 +269,7 @@ const RenderStub = struct {
+ test "render exposes live counters, rounds, prefill and TPOT without cache family" {
+     const gpa = std.testing.allocator;
+     var m: Metrics = .{ .gpa = gpa };
+-    m.note(std.testing.io, 10, 0, 3, 0, 0, 2, 1.0, null, null, 0.25, m.tpotValue(1_000_000_000, 3_000_000_000, 3));
++    m.note(std.testing.io, 10, 0, 3, .{ .rounds = 2, .prefill_seconds = 0.25, .queue_seconds = 0.125 }, 1.0, null, null, m.tpotValue(1_000_000_000, 3_000_000_000, 3));
+     var stub: RenderStub = .{};
+     var out: std.Io.Writer.Allocating = .init(gpa);
+     defer out.deinit();
+@@ -282,8 +293,8 @@ test "render exposes live counters, rounds, prefill and TPOT without cache famil
+ test "render counts restored prompt tokens where the engine keeps prompt states" {
+     const gpa = std.testing.allocator;
+     var m: Metrics = .{ .gpa = gpa };
+-    m.note(std.testing.io, 100, 0, 3, 0, 0, 2, 1.0, null, null, null, null);
+-    m.note(std.testing.io, 120, 96, 3, 0, 0, 2, 1.0, null, null, null, null);
++    m.note(std.testing.io, 100, 0, 3, .{ .rounds = 2 }, 1.0, null, null, null);
++    m.note(std.testing.io, 120, 96, 3, .{ .rounds = 2 }, 1.0, null, null, null);
+     var stub: RenderStub = .{ .info_value = .{ .prompt_cache = true } };
+     var out: std.Io.Writer.Allocating = .init(gpa);
+     defer out.deinit();
+@@ -319,7 +330,7 @@ test "metrics snapshot allocation failure releases the mutex" {
+     try std.testing.expect(failing.has_induced_failure);
+     failing.fail_index = std.math.maxInt(usize);
+     m.httpRequest(io, "client", 200);
+-    m.note(io, 10, 0, 3, 0, 0, 2, 1.0, null, null, 0.25, null);
++    m.note(io, 10, 0, 3, .{ .rounds = 2, .prefill_seconds = 0.25, .queue_seconds = 0.125 }, 1.0, null, null, null);
+     try m.render(io, &out.writer, stub.engine(), 4096);
+     try std.testing.expect(std.mem.indexOf(u8, out.written(), "requests_total{key=\"client\",status=\"200\"} 2") != null);
+     try std.testing.expect(std.mem.indexOf(u8, out.written(), "prompt_tokens_total 10") != null);
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index 1444526..2fd4ed8 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -260,10 +260,10 @@ pub const Server = struct {
+     }
+ 
+     /// Counts one finished request for /metrics.
+-    pub fn noteRequest(srv: *Server, prompt_len: usize, cached: usize, generated: usize, drafted: u64, accepted: u64, rounds: u64, received: i96, first: ?i96, last: ?i96, prefill: ?f64) void {
++    pub fn noteRequest(srv: *Server, prompt_len: usize, cached: usize, generated: usize, stats: api.Stats, received: i96, first: ?i96, last: ?i96) void {
+         const now = clock.nowNs(srv.io);
+         const tpot = srv.metrics.tpotValue(first, last, generated);
+-        srv.metrics.note(srv.io, prompt_len, cached, generated, drafted, accepted, rounds, @max(0, clock.seconds(now - received)), if (first) |f| clock.seconds(f - received) else null, if (first) |f| @max(0, clock.seconds(now - f)) else null, prefill, tpot);
++        srv.metrics.note(srv.io, prompt_len, cached, generated, stats, @max(0, clock.seconds(now - received)), if (first) |f| clock.seconds(f - received) else null, if (first) |f| @max(0, clock.seconds(now - f)) else null, tpot);
+     }
+ 
+     /// Accepts connections until ``stop`` is set, each on its own thread.
+diff --git a/zig/src/test_snapshot_import.zig b/zig/src/test_snapshot_import.zig
+new file mode 100644
+index 0000000..a2e5d45
+--- /dev/null
++++ b/zig/src/test_snapshot_import.zig
+@@ -0,0 +1,3 @@
++test {
++    _ = @import("families/dsv41/snapshot_store.zig");
++}

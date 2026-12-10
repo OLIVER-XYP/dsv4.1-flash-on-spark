@@ -1,0 +1,10 @@
+# Source via bench/run-paired.sh using a site-owned copy outside the repository.
+MIAAI_RECIPE_DIR=/opt/spark-bench/miaai-launcher
+MIAAI_IMAGE=spark-bench:miaai-matched
+OPT_IMAGE=spark-bench:optimized-matched
+TF_TOKENIZER_DIR=/opt/spark-bench/hf/hub/models--nvidia--DeepSeek-V4.1-Flash-1017-NVFP4/snapshots/480550d349ede47a048eb65a276c5c01a06256e2
+AGENTX_BIN=/opt/spark-bench/.venv/bin/agentx
+HF_HUB_CACHE=/opt/spark-bench/agentx-hf/hub
+BENCH_WORKER1=operator@spark-b
+BENCH_WORKER2=operator@spark-c
+BENCH_WORKER3=operator@spark-d

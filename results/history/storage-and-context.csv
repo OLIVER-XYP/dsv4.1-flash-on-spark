@@ -1,0 +1,8 @@
+area,run,measurement,protocol
+Mooncake SSD,November 131813-token prefix,GPU 0.97 s · SSD 1.31 s · cold write 73.57 s,TTFT in the November report
+Mooncake SSD,December 131105-token prefix,GPU 1.67 s · SSD 1.94 s · cold write 33.12 s,TTFT. Four ranks each persisted 129024 prefix tokens in 4 MiB blocks
+Mooncake SSD,December missing rank block,34.66 s cold vs 34.61 s recompute. Returned 42,Deleted one rank's entry after a cold write. All ranks repopulated the snapshot
+Mooncake SSD,December reactivation,32.97 s initial · 1.48 s GPU continuation · 1.48 s restored continuation · 1.46 s repeated,All four ranks recorded restoration after pressure from other prefixes
+NVMe contention,KV restore and Engram random reads,0.835 s isolated vs 2.608 s sharing NVMe,Indexed block restoration probe measured restore service time
+1M KV and admission,Server tokenizer boundary,1048525 input-content tokens accepted with max_tokens=1. 1048526 rejected,1048576 total context configuration. The server chat template is part of the admission budget
+1M local AgentX,Custom 14-request DAG,1048525 maximum actual input. 14 completed. TTFT P99 289.69 s,Custom DAG using AgentX tooling and unsafe override. Full Weka 1M one-hour data unavailable

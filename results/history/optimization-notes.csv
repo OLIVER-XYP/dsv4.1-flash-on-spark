@@ -1,0 +1,27 @@
+area,change,reference,variant,decision
+TP4 / RoCE,统一四机 RoCE MTU 后复核邻接环,Rank 1 MTU 1500，其他 rank 9000,全部 9000。四 rank 通过 1/6/16/48-row gather 正确性与联机烟测,保留
+TP4 / RoCE,NCCL channels 4 与 8 的 C8 对照,4 channels 83.0 tok/s，TTFT P95 6.15 s,8 channels 79.1 tok/s，TTFT P95 10.29 s,保留 4
+TP4 / RoCE,NCCL 通道数降到 2,4 channels,2 channels 未取得可替代的 C8 结果,保留 4
+TP4 / RoCE,NCCL buffer 降至 1 MiB,默认 buffer,减少约 2.8% 输出吞吐且 TTFT P95 和 ITL P99 变差,保留默认
+TP4 / RoCE,关闭 RDMA PDL 的 C8 对照,开启时 90.67 tok/s,关闭后输出约 −5.0%，TTFT P95 变差,保留 PDL
+Prefill 调度,让出式 prefill quantum 1 与 2 的 C8 对照,1 chunk 81.1 tok/s，TTFT P99 47.36 s,2 chunks 84.2 tok/s，TTFT P99 36.74 s,保留 2
+Prefill 调度,C16 将 quantum 2 降到 1,2 chunks 106.80 tok/s，TTFT P99 57.06 s,1 chunk 107.64 tok/s，TTFT P99 81.47 s,保留 2
+Prefill 算子,启用 L2 prefetch，C8,关闭 83.2 tok/s，TTFT P99 33.35 s,开启 85.7 tok/s，TTFT P99 33.78 s,保留
+Prefill 算子,调大 down-weight prefetch 容量,默认 8 MiB,16 MiB 输出 −3.84%，ITL P99 +27.45 ms,保留 8 MiB
+Prefill 算子,关闭 down-weight prefetch 容量,默认 8 MiB,0 MiB 退化,保留 8 MiB
+Prefill 算子,尝试调低 indexer RB,默认 RB=2,试 RB=1 输出 −4.0%,保留 RB=2
+Prefill 算子,尝试 PF_HINT=1,默认路径,C8 输出 −4.4%，TTFT P95 和 ITL P95/P99 变差,未采用
+Prefill 算子,尝试 PF_DN_NV stage 4,当前 native kernel,服务启动验收未过,未采用
+DSpark,启用 C8 prepass,关闭 prepass,900 s 同负载历史 A/B 吞吐约 +7.3%，TTFT 和 ITL 尾部改善,C8 保留
+DSpark,启用 C16 prepass,关闭 prepass,900 s 同负载历史 A/B 吞吐约 −6.1%，尾延迟变差,C16 关闭
+DSpark,在 C8 根据实时轮次决定 prepass,固定 C8 prepass 90.67 tok/s,gate8 84.26 tok/s，吞吐 −7.08%,未采用
+DSpark,C8 按配置并发决定 prepass,固定 C8 prepass 90.67 tok/s,gate8-v2 87.07 tok/s，吞吐 −3.97%,未采用
+DSpark,SERVED_K 调到 all,默认 solo,输出和尾部延迟未超过原配置,保留 solo
+SSD Engram,在 prefill 中预读 Engram 并保留工作线程,默认 worker,关闭 worker 后未超过原配置,保留 AIO 和预读
+SSD Engram,C16 缩半 AIO 环,106.80 tok/s，TTFT P99 57.06 s,100.28 tok/s，TTFT P99 82.18 s，每 rank 节省约 28 MiB,保留完整环
+Mooncake SSD,四 rank 前缀快照与缺块恢复,冷前缀 TTFT 34.66 s,丢一个 rank 块后重算 TTFT 34.61 s，两次返回相同答案,单独故障测试通过
+Mooncake SSD,前缀恢复与 Engram 在线读并发,仅恢复 0.835 s,同盘竞争时恢复 2.608 s,保留独立实验口径
+Mooncake SSD,在连续 C8 AgentX 开启主动闲置卸载,默认 idle=0,历史连续负载没有稳定收益,容量压测禁用 SSD KV
+Mooncake SSD,将存储块放大到 32 MiB,4 MiB 路径,离线桥接可运行，native 端到端启动阶段未过,未采用
+CUDA / 通信,采样 GB10 上的算子真实 dispatch,rank 0 Nsight Systems 300 s,NCCL AllGather+AllReduce 占核函数驻留时间 27.0%，两个主要 prefill kernel 占 33.2%，CSA2 5.3%，indexer 3.1%,历史采样
+并行方案,四 rank switchless TP4 与 owner 传输,沿用上游 2D 排列与邻接通信,本次双方固定四 rank TP4，PP/EP 无同口径数据,四机 TP4

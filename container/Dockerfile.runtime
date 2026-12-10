@@ -1,0 +1,13 @@
+ARG APP_IMAGE
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3
+FROM ${APP_IMAGE} AS application
+FROM ${BASE_IMAGE}
+COPY --from=application /opt/tensorfold/ /opt/tensorfold/
+COPY nccl/ /opt/tensorfold/nccl/
+ARG PYAV_VERSION=18.1.0
+RUN python3 -m pip install --no-cache-dir --only-binary=:all: --no-deps "av==${PYAV_VERSION}" \
+    && python3 -c 'import av, PIL'
+ENV PATH=/opt/tensorfold/native/bin:/opt/tensorfold/bin:${PATH}
+ENV LD_LIBRARY_PATH=/opt/tensorfold/nccl:${LD_LIBRARY_PATH}
+ENV TENSORFOLD_GRAMMAR_LIB=/opt/tensorfold/lib/libtfgrammar.so
+WORKDIR /workspace

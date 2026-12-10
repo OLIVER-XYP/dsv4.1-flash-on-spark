@@ -1,0 +1,11 @@
+recipe,model_format,workload,c8_output_tok_s,c16_output_tok_s,cold_128k_ttft_s,cold_128k_input_tok_s,provenance
+MiaAI NVFP4 initial,NVIDIA NVFP4,90-second sustained and independent cold prefill,134.72,152.61,93.79,1397,Prior local four-Spark report 2026-11-20
+MiaAI NVFP4 five prefill switches,NVIDIA NVFP4,90-second sustained and independent cold prefill,135.65,153.44,68.32,1918,Prior local four-Spark report November 2026
+MiaAI NVFP4 best archived short run,NVIDIA NVFP4,90-second sustained and independent cold prefill,158.88,192.73,32.94,3980,Prior local four-Spark report 2026-11-21 to 2026-11-22. Later sustained retest exited
+MiaAI official upstream,NVIDIA NVFP4,Upstream independent 128K cold prefill,,,34.27,,MiaAI fcef6cf README measurement October 31 2026
+MiaAI NVFP4 with Mooncake,NVIDIA NVFP4,90-second sustained and independent cold prefill,136.51,153.96,70.94,1848,Prior local four-Spark report November 2026
+TensorFold original checkpoint,DeepSeek FP8 and MXFP4,Separate local cold prefill,,,42.58,3079,Prior local four-Spark report November 2026
+BertholomusAI TensorFold,EXL3 4.0 bpw,Separate local cold prefill,,,39.21,3343,Prior local four-Spark report 2026-11-23
+Keenni TensorFold,EXL3 2.9 bpw,Local short-request sweep and independent cold prefill,128.7,149.8,72.11,1818,Prior local four-Spark report November 2026
+LakyFx TensorFold 4.0.5,EXL3 3.5 bpw,Separate local cold prefill,,,42.44,3089,Prior local four-Spark report November 2026
+Ondigo vLLM Winder,NVIDIA NVFP4,Local short streaming 256 output cap,,140.3,,,Prior local four-Spark report November 2026

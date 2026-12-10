@@ -1,0 +1,17 @@
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+*.env
+site.local.*
+raw/
+artifacts/
+inputs.json
+profile_export.jsonl
+*.safetensors
+*.whl
+*.tar.gz
+/runtime-context/
+/.source-cache/
+
+/.benchmark.lock

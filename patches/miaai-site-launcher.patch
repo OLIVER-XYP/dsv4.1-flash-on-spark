@@ -1,0 +1,152 @@
+diff --git a/start.sh b/start.sh
+--- a/start.sh
++++ b/start.sh
+@@ -73,9 +73,12 @@
+ running_worker() { [[ "$(worker "$1" docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
+ all_running() { local i; running_here || return 1; for i in 1 2 3; do running_worker "$i" || return 1; done; }
+ if (( ! DRY )) && [[ "$MODE" == start ]] && all_running; then
+-  log "$CONTAINER_NAME is already running on all 4 Sparks (port $PORT): nothing to do. $(launcher "$FABRIC_EXPECT") restart restarts it, ./stop.sh stops it."
++  log "$CONTAINER_NAME is already running on all 4 Sparks (port $PORT): nothing to do. ./start.sh restart restarts it, ./stop.sh stops it."
+   exit 0
+ fi
++
++# Local NVFP4 files and generated caches were prepared on each rank.
++PREPARE="${PREPARE:-0}"
+ 
+ # ---------------------------------------------------------------- 1. setup
+ step 1 "Setup: image, checkpoint, weight files and kit on spark1; NFS volumes on the workers"
+@@ -139,15 +142,14 @@
+ FOLLOW+=" --graphs $GRAPHS --side $SIDE --prefetch $PREFETCH --aio $ENGRAM_AIO"
+ step 3 "Launch: container $CONTAINER_NAME, ranks 3 to 1 on the workers, then rank 0 here"
+ IFS=, read -r -a ORD <<<"$NODE_ORDER"
+-LOCAL_RANKS=()   # the workers that read their weight file from their own disk
+ for i in 3 2 1; do
+   # its weight file from its own disk when the copy there (prepare.sh) matches this Spark's, else over NFS
+   rank_dir="$DATA/rank-cache"; rank_mount=""
+   rf=""; [[ "$RANK_LOCAL" != 1 ]] || rf=$(rank_file "${ORD[i]}")
+   if [[ -n "$rf" ]] && worker "$i" "[[ \"\$(stat -c '%s %Y' $WORKER_RANK_DIR/${rf##*/} 2>/dev/null)\" == '$(rank_stamp "$rf")' ]]" 2>/dev/null; then
+-    rank_dir=/rank-local; rank_mount="-v $WORKER_RANK_DIR:/rank-local:ro"; LOCAL_RANKS=("$i" "${LOCAL_RANKS[@]}")
++    rank_dir=/rank-local; rank_mount="-v $WORKER_RANK_DIR:/rank-local:ro"
+   elif [[ "$RANK_LOCAL" == 1 ]]; then
+-    warn "rank $i reads its weight file over NFS: no matching copy in $WORKER_RANK_DIR on $(worker_host "$i") (PREPARE=1 $(launcher "$FABRIC_EXPECT") restart makes one)"
++    warn "rank $i reads its weight file over NFS: no matching copy in $WORKER_RANK_DIR on $(worker_host "$i") (PREPARE=1 ./start.sh restart makes one)"
+   fi
+   # Engram's tables from the worker's own disk (prepare.sh), the rest over NFS; with packed shards the tables' headers
+   # come over NFS and the rows from the shards on the worker's disk
+@@ -159,7 +161,7 @@
+     engram_mount="-v $WORKER_ENGRAM_DIR:/engram:ro"
+   fi
+   [[ "$RDMA" == 0 ]] || cmd+=" --rdma ${NODE_HCAS[i]}"   # this node's RoCE devices
+-  remote="mkdir -p \$HOME/.cache/dsv41-tensorfold && docker run -d --name $CONTAINER_NAME $RUN_ARGS -v $NFS_VOLUME:/hf:ro $engram_mount $rank_mount $(envs "${ENGINE_ENV[@]}") $(rank_nccl_env "$i") $IMAGE $cmd"
++  remote="docker run -d --name $CONTAINER_NAME $RUN_ARGS -v $HF_CACHE:/hf:ro $engram_mount $rank_mount $(envs "${ENGINE_ENV[@]}") $(rank_nccl_env "$i") $IMAGE $cmd"
+   if (( DRY )); then printf '[dry-run] rank %s on %s:\n  %s\n' "$i" "$(worker_host "$i")" "$remote"; continue; fi
+   log "Rank $i on $(worker_host "$i"): $cmd"
+   worker "$i" "$remote" >/dev/null || die "could not start rank $i on $(worker_host "$i")"
+@@ -176,23 +178,31 @@
+ # drafts off on rank 0 as on the followers (a follower without the drafter refuses a drafted round)
+ [[ "$DRAFTS" == 1 ]] || SERVE+=(--no-drafts)
+ SERVE+=("$@")
+-here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS -v "$HF_CACHE:/hf:ro")
++# Optional rank0-only Nsys dispatch census. RANK0_PROFILE=1 wraps only the API/rank0 process;
++# followers remain uninstrumented so TP timing is not uniformly distorted.
++RANK0_PREFIX=(); RANK0_MOUNT=()
++if [[ "${RANK0_PROFILE:-0}" == 1 ]]; then
++  NSYS_HOST_DIR="${NSYS_HOST_DIR:-/opt/nvidia/nsight-systems/2025.3.2}"
++  NSYS_CONTAINER_DIR="/opt/nvidia/nsight-systems/2025.3.2"
++  NSYS_BIN="${NSYS_CONTAINER_BIN:-$NSYS_CONTAINER_DIR/target-linux-sbsa-armv8/nsys}"
++  NSYS_SESSION="${NSYS_SESSION:-tfprof}"
++  NSYS_OUTPUT="${NSYS_OUTPUT:-/learn/tfprof}"
++  RANK0_MOUNT=(-v "$NSYS_HOST_DIR:$NSYS_CONTAINER_DIR:ro")
++  RANK0_PREFIX=("$NSYS_BIN" launch "--session-new=$NSYS_SESSION" "--trace=${NSYS_TRACE:-cuda,nvtx}" "--cuda-graph-trace=${NSYS_CUDA_GRAPH_TRACE:-node}" "--cuda-flush-interval=${NSYS_CUDA_FLUSH_INTERVAL:-1000}")
++fi
++here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS -v "$HF_CACHE:/hf:ro" "${RANK0_MOUNT[@]}")
++[[ -z "${LEARN_HOST_DIR:-}" ]] || here+=(-v "$LEARN_HOST_DIR:${LEARN_CONTAINER_DIR:-/learn}")
+ [[ "$ENGRAM_PACKED" != 1 ]] || here+=(-v "$(packed_dir_here):/engram-packed:ro")
+ [[ "$RDMA" == 0 ]] || ENV0+=("TF_RDMA_DEVICES=${NODE_HCAS[0]}")
+ for x in "${ENV0[@]}" "${ENGINE_ENV[@]}"; do here+=(-e "$x"); done
+ read -r -a nenv <<<"$(rank_nccl_env 0)"
+-here+=("${nenv[@]}" "$IMAGE" "${SERVE[@]}")
++here+=("${nenv[@]}" "$IMAGE" "${RANK0_PREFIX[@]}" "${SERVE[@]}")
+ if (( DRY )); then printf '[dry-run] rank 0 here:\n  %s\n' "$(printf '%q ' "${here[@]}")"; exit 0; fi
+ log "Rank 0 here: ${SERVE[*]}"
+ "${here[@]}" >/dev/null
+ 
+ # ---------------------------------------------------------------- 4. load
+-# where the workers read their weight file (most of the ~75 GiB): over NFS, unless RANK_LOCAL=1 mounted their own copy
+-local_n=${#LOCAL_RANKS[@]}; local_list=$(IFS=,; echo "${LOCAL_RANKS[*]}")
+-if (( local_n == 3 )); then step 4 "Loading: ~75 GiB of weights on each Spark from its own disk, then the caches (a minute or two)"
+-elif (( local_n == 1 )); then step 4 "Loading: ~75 GiB of weights on each Spark over NFS (rank $local_list from its own disk), then the caches (a few minutes)"
+-elif (( local_n == 2 )); then step 4 "Loading: ~75 GiB of weights on each Spark over NFS (ranks $local_list from their own disks), then the caches (a few minutes)"
+-else step 4 "Loading: ~75 GiB of weights on each Spark over NFS, then the caches (a few minutes)"; fi
++step 4 "Loading: ~75 GiB of weights on each Spark over NFS, then the caches (a few minutes)"
+ # Neither log follower may retain the parent launcher lock after it exits.
+ docker logs -f "$CONTAINER_NAME" 8>&- 2>&1 | sed -u "s/^/  ${D}│${R} /" 8>&- &
+ LOGS_PID=$!
+@@ -243,7 +253,7 @@
+     API      http://${IP:-<spark-address>}:$PORT/v1   (model: $SERVED_NAME)
+     Window   $CONTEXT tokens · $PARALLEL at once · $MODEL_FORMAT · drafts $( [[ "$DRAFTS" == 1 ]] && echo on || echo off) · images $( [[ "$VISION" == 1 ]] && echo on || echo off)
+     Logs     docker logs -f $CONTAINER_NAME$(for i in 1 2 3; do printf '   (rank %s: ssh %s docker logs -f %s)' "$i" "$(worker_host "$i")" "$CONTAINER_NAME"; done)
+-    Restart  $(launcher "$FABRIC_EXPECT") restart
++    Restart  ./start.sh restart
+     Stop     ./stop.sh
+ 
+ EOF
+diff --git a/scripts/nodes.sh b/scripts/nodes.sh
+--- a/scripts/nodes.sh
++++ b/scripts/nodes.sh
+@@ -284,7 +284,7 @@
+     dev=${n##*/}
+     [[ -d $n/device/infiniband && "$(cat "$n/operstate" 2>/dev/null)" == up ]] || continue
+     hca=$(ls "$n/device/infiniband" | head -1)
+-    for cidr in $(ip -o -4 addr show dev "$dev" | awk '{print $4}'); do
++    for cidr in $(ip -o -4 addr show dev "$dev" | awk 'NR == 1 {print $4; exit}'); do
+       want=$(printf '0000:0000:0000:0000:0000:ffff:%02x%02x:%02x%02x' $(tr '.' ' ' <<<"${cidr%/*}"))
+       idx=-
+       for f in /sys/class/infiniband/"$hca"/ports/1/gids/*; do
+@@ -381,8 +381,6 @@
+ # sends to the neighbours, which relay to the rank across (patch 0099, TF_ROCE_RING=1); and a worker across the ring
+ # from the head gets the head's address on its route there (an address on lo the Sparks route between them, say) for
+ # its rendezvous and NFS. FABRIC=mesh: every pair cabled.
+-# launcher <ring|mesh>: the start script for that fabric (./start.sh stops on a ring, ./start-switchless.sh on a switch)
+-launcher() { if [[ "$1" == ring ]]; then echo ./start-switchless.sh; else echo ./start.sh; fi; }
+ FABRIC=mesh
+ RING_PREFIX=""   # pair_links' "prefix": NCCL_IB_SUBNET_PREFIX_LEN on a ring (its graph files)
+ detect_links() {
+@@ -493,7 +491,7 @@
+       # DRY_RUN=1 changes nothing: the paths the docker commands name, no files written
+       if (( r == 0 )); then path="$STATE_DIR/nccl-graph-rank0"
+       else
+-        path=$(worker "$r" 'echo "$HOME/.local/state/dsv41-tensorfold/nccl-graph-rank'"$r"'"') ||
++        path="$STATE_DIR/nccl-graph-rank$r"; worker "$r" true ||
+           die "could not reach $(worker_host "$r") for its NCCL graphs' path"
+       fi
+       log "DRY_RUN: rank $r's NCCL graph files would be written to $path{,-link-prev,-link-next}.xml"
+@@ -502,7 +500,7 @@
+     fi
+     if (( r == 0 )); then path="$STATE_DIR/nccl-graph-rank0"; mkdir -p "$STATE_DIR"
+     else
+-      path=$(worker "$r" 'mkdir -p "$HOME/.local/state/dsv41-tensorfold" && echo "$HOME/.local/state/dsv41-tensorfold/nccl-graph-rank'"$r"'"') ||
++      path="$STATE_DIR/nccl-graph-rank$r"; worker "$r" "mkdir -p '$STATE_DIR'" ||
+         die "could not reach $(worker_host "$r") to write its NCCL graphs"
+     fi
+     # the ring (rank r of TP), and the node's two-rank links to its previous (rank 1 there) and next (rank 0) neighbour,
+@@ -548,6 +546,7 @@
+   local dev=$1 hcas=$2 gid=$3
+   echo "-e NCCL_SOCKET_IFNAME=$dev -e NCCL_IB_HCA=$hcas -e NCCL_IB_GID_INDEX=$gid" \
+        "-e NCCL_MIN_NCHANNELS=${NCCL_CHANNELS:-4} -e NCCL_MAX_NCHANNELS=${NCCL_CHANNELS:-4}" \
++       ${NCCL_SOCKET_FAMILY:+-e NCCL_SOCKET_FAMILY=$NCCL_SOCKET_FAMILY} \
+        ${NCCL_DEBUG:+-e NCCL_DEBUG=$NCCL_DEBUG}
+ }
+ # TP>2, from the owner's 3-Spark vLLM recipe on this triangle: the bootstrap socket on the network every node shares;
+@@ -576,8 +575,10 @@
+   [[ -z "${4:-}" || -z "$RING_PREFIX" ]] || ring+=" -e NCCL_IB_SUBNET_PREFIX_LEN=${NCCL_IB_SUBNET_PREFIX_LEN:-$RING_PREFIX}"
+   echo "-e NCCL_SOCKET_IFNAME=$dev -e NCCL_IB_HCA=$hcas ${gid:+-e NCCL_IB_GID_INDEX=$gid} $ring" \
+        "-e NCCL_CROSS_NIC=${NCCL_CROSS_NIC:-1} -e NCCL_IB_SUBNET_AWARE_ROUTING=${NCCL_IB_SUBNET_AWARE_ROUTING:-1}" \
+-       "-e NCCL_P2P_DISABLE=1 -e NCCL_SHM_DISABLE=1" \
++       "-e NCCL_P2P_DISABLE=1 -e NCCL_SHM_DISABLE=1 -e NCCL_NET=IB" \
++       "-e NCCL_SWITCHLESS_RING_ONLY=1 -e NCCL_IB_EXTENDED_IPV4_GIDS=1 -e NCCL_IB_PRESERVE_PCI_DOMAIN=1 -e NCCL_IB_ROUTE_DIAGNOSTICS=1 -e NCCL_CUMEM_ENABLE=0" \
+        "-e NCCL_MIN_NCHANNELS=${NCCL_CHANNELS:-4} -e NCCL_MAX_NCHANNELS=${NCCL_CHANNELS:-4}" \
++       ${NCCL_SOCKET_FAMILY:+-e NCCL_SOCKET_FAMILY=$NCCL_SOCKET_FAMILY} \
+        ${NCCL_DEBUG:+-e NCCL_DEBUG=$NCCL_DEBUG} \
+        ${NCCL_BUFFSIZE:+-e NCCL_BUFFSIZE=$NCCL_BUFFSIZE} ${NCCL_LL128_BUFFSIZE:+-e NCCL_LL128_BUFFSIZE=$NCCL_LL128_BUFFSIZE} \
+        ${NCCL_PROTO:+-e NCCL_PROTO=$NCCL_PROTO}
