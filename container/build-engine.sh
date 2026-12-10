@@ -20,11 +20,15 @@ if [[ "$variant" == optimized ]]; then
     cp "$repo/patches/tensorfold-lab.patch" "$recipe/zig/patches/9999-tensorfold-lab.patch"
 fi
 mkdir -p "$context/build/zig"
-cp "$recipe/zig/Dockerfile" "$context/build/Dockerfile"
+sed -e '/^ARG SM=121$/a\
+ARG TF_BUILD_JOBS=2
+' -e 's/-j"$(nproc)" install native grammar/-j"${TF_BUILD_JOBS}" install native grammar/' \
+    "$recipe/zig/Dockerfile" > "$context/build/Dockerfile"
 cp -r "$recipe/zig/patches" "$context/build/zig/patches"
 patches_hash=$(cd "$context/build" && LC_ALL=C sha256sum zig/patches/*.patch | sha256sum | cut -d ' ' -f 1)
 docker build --platform linux/arm64 --tag "$image" \
     --build-arg "BASE_IMAGE=${RUNTIME_BASE_IMAGE:-$BASE_RUNTIME@$BASE_RUNTIME_ARM64_MANIFEST}" \
     --build-arg "TF_REPO=$TENSORFOLD_REPO" --build-arg "TF_REF=$TENSORFOLD_REF" \
     --build-arg "ZIG_VERSION=$ZIG_VERSION" --build-arg "ZIG_SHA256=$ZIG_SHA256" \
+    --build-arg "TF_BUILD_JOBS=${TF_BUILD_JOBS:-2}" \
     --build-arg "PATCHES_HASH=$patches_hash" "$context/build"

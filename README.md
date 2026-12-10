@@ -6,9 +6,12 @@ A four-node TensorFold deployment for the NVIDIA NVFP4 checkpoint, with TP4 over
 
 ## Results
 
-The [HTML report](docs/report.html) and [aggregate JSON](results/matched-20261210.json) cover C8 and C16 replay on the same four systems. We ran the same 3,600-second AgentX Weka 256K workload against the pinned MiaAI upstream engine and our optimized deployment. The report also records earlier AgentX runs, the 128K cold-prefill experiments, and the independent Mooncake and 1M tests. The definition of C8 is eight configured agents. Agent branch execution can put more than eight HTTP requests in flight.
+We ran the same 3,600-second AgentX Weka 256K workload against the pinned MiaAI upstream engine and our optimized deployment. C8 represents eight configured agents. Agent branches can raise the number of in-flight HTTP requests above eight. The report also records earlier AgentX runs, the 128K cold-prefill experiments, and the independent Mooncake and 1M tests. [HTML report](docs/report.html) · [Aggregate JSON](results/matched-20261210.json)
 
 The first-quadrant chart uses output tok/s per Spark on Y and `1 / P90(end-to-end request seconds / output tokens)` on X. The second chart uses mean request-level `1 / ITL` on X and cluster output tok/s on Y. Both charts include an explicit workload and units. See [metrics and evidence](docs/reproduce.md#read-the-results).
+
+<!-- matched-replay-table:start -->
+<!-- matched-replay-table:end -->
 
 ## Reproduce the deployment and the benchmark
 
