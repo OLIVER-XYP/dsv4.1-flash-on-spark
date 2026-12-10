@@ -66,7 +66,11 @@
     "evidence": "archived",
     "send_window_s": 3600,
     "date": "2026-12-07",
-    "profile": "prepass enabled"
+    "profile": "prepass enabled",
+    "receipt_sha256": "990263851f514932834deccd9ccbc46b771fcf56ca91a588e0d2bd3309d40bee",
+    "timeslice_span_s": 3597.0,
+    "timeslice_output_tokens": 395103.0,
+    "timeslice_output_tok_s": 109.84236864053378
   },
   {
     "benchmark_duration_s": 3758.72756736,
@@ -411,6 +415,10 @@
     "evidence": "archived",
     "send_window_s": 3600,
     "date": "2026-12-03",
-    "profile": "earlier NVFP4 deployment"
+    "profile": "earlier NVFP4 deployment",
+    "receipt_sha256": "0d85d3ec4a23b47456957a87cc4bafb47823da03f3471b861faaeebca1f6114d",
+    "timeslice_span_s": 3599.0,
+    "timeslice_output_tokens": 301655.0,
+    "timeslice_output_tok_s": 83.816337871631
   }
 ]

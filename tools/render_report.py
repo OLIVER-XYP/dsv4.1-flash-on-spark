@@ -15,13 +15,14 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator
+from matplotlib.transforms import Bbox
 
 ROOT = Path(__file__).resolve().parents[1]
 SERIES = {
     'miaai': ('MiaAI upstream', 'MiaAI 上游', '#7450aa', 'o', '-'),
     'optimized': ('Optimized build', '优化版', '#067a63', 'D', '-'),
-    'historical': ('Archived Dec 7', '12 月 7 日历史优化版', '#637687', 's', '--'),
-    'dec03': ('Archived Dec 3', '12 月 3 日历史 NVFP4', '#a45919', '^', ':'),
+    'historical': ('Archived Dec 7 optimized', '12 月 7 日归档优化版', '#637687', 's', '--'),
+    'dec03': ('Archived Dec 3 local baseline', '12 月 3 日本地派生基线', '#a45919', '^', ':'),
 }
 PRETTY = {'pending': '待归档', 'no-profiling-export': '无正式采样导出',
           'partial-or-failed': '部分完成或失败', 'complete': '完成'}
@@ -58,21 +59,27 @@ def make_plot(rows, x_key, y_key, xlabel, ylabel, output):
         ax.plot([point[x_key] for point in points], [point[y_key] for point in points],
                 color=color, marker=marker, linestyle=line, linewidth=2 if name in ('miaai', 'optimized') else 1.3,
                 markersize=7, markeredgecolor='white', markeredgewidth=.9, label=legend)
-        for point in points:
-            x, y = point[x_key], point[y_key]
-            gap_x = 0.065 * ax.get_xlim()[1]
-            gap_y = 0.10 * ax.get_ylim()[1]
-            close = sum(1 for old_x, old_y in labels if abs(old_x-x) < gap_x and abs(old_y-y) < gap_y)
-            labels.append((x, y))
-            if name in ('miaai', 'optimized') or close >= 2:
-                offset = (8, 11) if name == 'miaai' else (9, -17)
-            elif point['clients'] in (8, 32, 48):
-                offset = (8, -15 if point['clients'] in (8, 32) else 8)
-            else:
-                offset = (8, 8)
-            ax.annotate(f'C{point["clients"]}', (x, y), xytext=offset, textcoords='offset points', fontsize=9,
-                        color=color, weight='bold' if name in ('miaai','optimized') else 'normal')
-    ax.legend(loc='lower right', frameon=True, facecolor='white', edgecolor='#dce6eb', framealpha=.96)
+        labels.extend((point, name, color) for point in points)
+    legend = ax.legend(loc='lower right', frameon=True, facecolor='white', edgecolor='#dce6eb', framealpha=.96)
+    fig.canvas.draw()
+    render = fig.canvas.get_renderer()
+    occupied = [legend.get_window_extent(render)]
+    for point, _, _ in labels:
+        px, py = ax.transData.transform((point[x_key], point[y_key]))
+        occupied.append(Bbox.from_extents(px - 8, py - 8, px + 8, py + 8))
+    for point, name, color in labels:
+        timeout = point.get('profiling_completion', {}).get('grace_period_timed_out')
+        text = f'C{point["clients"]}' + ('*' if timeout else '')
+        annotation = ax.annotate(text, (point[x_key], point[y_key]), xytext=(0, 0), textcoords='offset points',
+                                 fontsize=9, color=color, clip_on=True, annotation_clip=False,
+                                 weight='bold' if name in ('miaai', 'optimized') else 'normal')
+        annotation.set_in_layout(False)
+        for offset in ((8, 6), (8, -14), (-24, 8), (-26, -16), (8, 16), (8, -24), (-34, 2), (18, 4)):
+            annotation.set_position(offset)
+            box = annotation.get_window_extent(render).expanded(1.12, 1.22)
+            if ax.bbox.contains(*box.min) and ax.bbox.contains(*box.max) and not any(box.overlaps(item) for item in occupied):
+                break
+        occupied.append(box)
     output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output, dpi=175)
     plt.close(fig)
@@ -103,7 +110,9 @@ def format_range(row, metric, labels):
 
 def comparison_rows(current):
     i = {(row['series'], row['clients']):row for row in current if row['status'] == 'complete'}
-    fields = [('集群输出 tok/s','output_tok_s'), ('端到端 P90 tok/s/user','e2e_interactivity_p90'),
+    fields = [('AIPerf 集群输出 tok/s','output_tok_s'),
+              ('按请求跨度集群输出 tok/s','request_span_output_tok_s'),
+              ('端到端 P90 tok/s/user','e2e_interactivity_p90'),
               ('纯解码均值 tok/s/user','decode_tok_s_user_mean'),('TTFT P95 s','ttft_s_p95'),
               ('TTFT P99 s','ttft_s_p99'),('ITL P99 ms','itl_ms_p99')]
     result = []
@@ -127,8 +136,12 @@ def main_result(rows):
             continue
         a, b = data['miaai'], data['optimized']
         change = 100 * (b['output_tok_s'] / a['output_tok_s'] - 1)
-        chunks.append(f'C{clients} 集群输出由 {a["output_tok_s"]:.2f} 变为 {b["output_tok_s"]:.2f} tok/s（{change:+.1f}%），TTFT P99 由 '
-                      f'{num(a,"ttft_s_p99")} 变为 {num(b,"ttft_s_p99")} 秒。')
+        chunks.append(f'C{clients} 的 AIPerf 输出吞吐为 {a["output_tok_s"]:.2f} → '
+                      f'{b["output_tok_s"]:.2f} tok/s（{change:+.1f}%），TTFT P99 为 '
+                      f'{num(a,"ttft_s_p99")} → {num(b,"ttft_s_p99")} 秒。')
+        if any(row.get('profiling_completion', {}).get('grace_period_timed_out') for row in (a, b)):
+            chunks.append(f'本档出现排空超时，按请求跨度重算为 '
+                          f'{num(a,"request_span_output_tok_s")} → {num(b,"request_span_output_tok_s")} tok/s。')
     return ' '.join(chunks) if chunks else '同口径配对结果尚未齐全，图中的历史点来自已归档的一小时采样。'
 
 
@@ -142,6 +155,7 @@ def main():
     current = json.loads(args.matched.read_text())
     history_dir = ROOT / 'results/history'
     past = json.loads((history_dir / 'agentx-256k-1h.json').read_text())
+    weka_1m = json.loads((history_dir / 'weka-1m.json').read_text())
     comparison = comparison_rows(current)
     figures = args.html.parent / 'figures'
     x = make_plot(current + past, 'e2e_interactivity_p90', 'output_tok_s_chip',
@@ -152,6 +166,8 @@ def main():
     telemetry = []
     resources = []
     validity_rows = []
+    timing_rows = []
+    drain_notes = []
     for row in current + past:
         label = f'{SERIES[row["series"]][1]} C{row["clients"]}'
         status = PRETTY.get(row['status'], row['status'])
@@ -168,6 +184,19 @@ def main():
                           num(data,'lane_queue_mean_s',3),format_range(data,'lane_queue',('p95_bucket_upper_s','p99_bucket_upper_s')),
                           num(data,'dspark_accepted_per_round',3),num(data,'dspark_draft_token_accept_pct')))
         if row in current:
+            phase = data.get('profiling_completion', {})
+            timeout = {True: '有', False: '无'}.get(phase.get('grace_period_timed_out'), '—')
+            timing_rows.append((label, num(data, 'client_counted_output_tokens', 0),
+                                num(data, 'throughput_window_s'), num(data, 'benchmark_duration_s'),
+                                num(data, 'request_span_output_tok_s'), timeout,
+                                num(phase, 'cleanup_future_joins', 0)))
+            if phase.get('grace_period_timed_out'):
+                text = (f'{label} 达到排空时限。Harness 记录 HTTP 已发出 {num(phase,"sent_http",0)} 条、'
+                        f'完成 {num(phase,"completed_http",0)} 条、取消 {num(phase,"cancelled_http",0)} 条、'
+                        f'错误 {num(phase,"http_errors",0)} 条。')
+                if phase.get('cleanup_future_joins'):
+                    text += f'回放清理时记录 {num(phase,"cleanup_future_joins",0)} 个尚未清除的 future join。'
+                drain_notes.append(f'<p>{escape(text)}</p>')
             coverage = next((obj for obj in row.get('duration_coverage', []) or []
                              if obj.get('phase_name') == 'profiling'), {})
             validity_rows.append((label,status,row.get('harness_exit','—'),
@@ -190,10 +219,30 @@ def main():
         storage_runs = list(csv.reader(stream))[1:]
     latest_comparison = (table(('并发与指标','MiaAI 上游','优化版','相对变化'),comparison)
                          if comparison else '<p>等同并发的两轮正式结果归档后计算。</p>')
+    timing_table = table(('配置', '输出 token 数', 'AIPerf 吞吐分母 s', '首请求至末响应 s',
+                          '按请求跨度 tok/s', '排空超时', '清理时 future join'), timing_rows)
+    same_turn_rows = []
+    for row in current:
+        cohort = row.get('same_turn_ttft')
+        if cohort is None:
+            continue
+        same_turn_rows.append((f'C{row["clients"]}', num(cohort, 'shared_source_turns', 0),
+                               num(cohort, 'equal_input_unique_pairs', 0),
+                               format_range(cohort, 'miaai_ttft_s', ('p50', 'p95')),
+                               format_range(cohort, 'optimized_ttft_s', ('p50', 'p95')),
+                               num(cohort, 'paired_ttft_change_s_p50')))
+    same_turn_section = ''
+    if same_turn_rows:
+        same_turn_section = '<h3>共享 trace 请求子集</h3>' + table(
+            ('并发', '重合源请求', '唯一且输入 token 数相同的配对', 'MiaAI TTFT P50/P95 s',
+             '优化版 TTFT P50/P95 s', '配对 TTFT 差值中位数 s'), same_turn_rows)
+        same_turn_section += ('<p class="muted">按 AgentX 的来源 trace、请求位置和轮次匹配，'
+                              '剔除重复 ID 和输入 token 数不同的行。缓存命中和同时运行的请求仍随闭环回放变化。'
+                              '差值为优化版减 MiaAI。</p>')
     resource_table = (table(('配置与 rank','NVMe','最低可用统一内存 GiB','峰值 Mlocked GiB','读 MiB/s','写 MiB/s',
                              '读 await ms','写 await ms','平均队列深度'), resources)
                       if resources else '<p>等四 rank 采样归档后列出。</p>')
-    rows_table = table(('配置','状态','请求 / 错误','错误率 %','观测时长 s','集群输出 tok/s','每 GB10 tok/s',
+    rows_table = table(('配置','状态','请求 / 错误','错误率 %','首请求至末响应 s','集群输出 tok/s','每 GB10 tok/s',
                         '端到端交互 P90','纯解码速率均值','TTFT P50/P95/P99 s',
                         'ITL P50/P95/P99 ms','前缀命中 %'),measures)
     telemetry_table = table(('配置','HTTP 在途 均值/P95/峰值','服务端解码 均值/P95/峰值',
@@ -203,6 +252,12 @@ def main():
                            '128K 输入 tok/s','出处'),separate_workload)
     notes_table = table(('组件','改动','对照','历史实测','结论'),optimization_notes)
     storage_table = table(('组件','试验','实测','口径'),storage_runs)
+    million_table = table(('日期与并发', '发送窗口 s', '请求 / 错误', '最大输入 tokens', '整轮输出 tok/s',
+                           '切片输出 tok/s', 'TTFT P99 s', 'ITL P99 ms', '前缀命中 %', 'Benchmark ID'),
+                          [(f'{row["label_zh"]} C{row["clients"]}', num(row, 'send_window_s', 0),
+                            f'{num(row,"request_count",0)} / {num(row,"errors",0)}', num(row, 'input_tokens_max', 0),
+                            num(row, 'output_tok_s'), num(row, 'timeslice_output_tok_s'), num(row, 'ttft_s_p99'),
+                            num(row, 'itl_ms_p99'), num(row, 'cache_read_pct'), row['benchmark_id']) for row in weka_1m])
     coverage_table = table(('配置','状态','Harness 返回值','TTFT 窗口覆盖','ITL 窗口覆盖',
                             '输入 P50 tokens','输出 P50 tokens','最大输入 tokens','Benchmark ID'), validity_rows)
     validity = '四轮正式采样完成' if len(current) == 4 and all(row['status']=='complete' for row in current) else '配对采样归档中'
@@ -234,12 +289,15 @@ ul,ol{{padding-left:24px}}li{{margin:7px 0;max-width:100ch}}footer{{padding:28px
 <nav aria-label="报告目录"><a href="#results">吞吐与交互性</a><a href="#telemetry">真实并发与 I/O</a><a href="#controls">复现条件</a><a href="#archive">历史基线</a><a href="#optimization">优化记录</a><a href="#sources">来源</a></nav></div></header>
 <main class="wrap"><section id="results"><h2>吞吐与交互性</h2><p class="lede">{escape(main_result(current))}</p>
 <div class="plotgrid"><figure><h3>InferenceX 坐标</h3>{embed_image(x,'第一象限。横轴为 P90 端到端交互速度，纵轴为每台 GB10 的输出吞吐。各点标出配置的 AgentX 客户端数。')}
-<figcaption>横轴为 <code>1 / P90(端到端请求秒数 / 输出 token 数)</code>。纵轴为 AIPerf 集群输出吞吐 ÷ 4。</figcaption></figure>
+<figcaption>横轴为 <code>1 / P90(端到端请求秒数 / 输出 token 数)</code>。纵轴为 AIPerf 集群输出吞吐 ÷ 4。星号标出排空超时的轮次。</figcaption></figure>
 <figure><h3>纯解码用户速度</h3>{embed_image(y,'横轴为 AIPerf 每请求纯解码速度均值，纵轴为集群总输出吞吐。')}
-<figcaption>横轴为 AIPerf 对每条流式请求计算 <code>1 / ITL</code> 后取均值。纵轴为四机集群输出吞吐。</figcaption></figure></div>
+<figcaption>横轴为按请求计算 <code>1 / ITL</code> 的均值，纵轴沿用 AIPerf 的四机总吞吐。每个请求在横轴均值中权重相同。在线并发取 HTTP 实测数。</figcaption></figure></div>
 <p class="muted">实线为本次两套版本。灰色虚线和棕色点为历史运行，版本、负载设置和状态见表。C8/C16 是在线 Agent 数，一个 Agent 可以同时派发多条请求。</p>
-{rows_table}<p class="muted">观测时长采用 AIPerf 正式窗口的实际时长，包括收尾已完成请求，预热保持独立。前缀命中百分比来自响应 usage。破折号表示没有该数据。</p>
+{rows_table}<p class="muted">前缀命中百分比来自响应 usage。破折号表示没有该数据。</p>
+<h3>吞吐的两个时间分母</h3>{timing_table}
+<p>图上保留 AIPerf 的 <code>output_token_throughput</code>，其分母可含最后一条响应结束后的排空等待。用相同的 <code>total_osl</code> 除以首请求至末响应的时间（<code>benchmark_duration</code>），可以量化收尾等待对数据的影响。该重算值也受闭环回放的请求分布影响。</p>{''.join(drain_notes)}
 <h3>同并发优化幅度</h3>{latest_comparison}
+{same_turn_section}
 <h3>正式窗口覆盖率与请求长度</h3>{coverage_table}<p class="muted">Harness 要求两项窗口覆盖率均达到 0.95。请求长度反映闭环回放实际走到的工作量。</p></section>
 <section id="telemetry"><h2>真实并发、排队与存储</h2>{telemetry_table}
 <p>AIPerf 使用请求起止时间计算 HTTP 在途分布。服务端活跃解码与等待请求以约 2 秒间隔采样，短暂峰值可能落在采样点之间。排队 P99 表示 Prometheus 直方图命中的桶上界。客户端解码估计来自 AIPerf 请求阶段计时。</p>
@@ -253,9 +311,15 @@ ul,ol{{padding-left:24px}}li{{margin:7px 0;max-width:100ch}}footer{{padding:28px
 <li>每轮 3,600 秒发送窗口，尾部等待预算 900 秒。AgentX 为闭环回放，较快的一方可在一小时内走到更后面的请求，因此完成数和请求长短分布会变化。一档一轮为本地实测点，统计不确定性仍取决于重复试验。</li>
 </ul></section>
 <section id="archive"><h2>历史基线与适用范围</h2>
-<p>上表的 12 月 3 日和 12 月 7 日系列复用历史 Weka 256K 一小时记录。下表给出不同部署、量化和脚本的补充基线，用于评估冷 prefill 和短序列场景。C8/C16 的脚本口径随表中工作负载而变。</p>{archive_table}
-<p>另一个四 Spark 环网 vLLM 部署 <code>spark-ds41f</code> 报告了 CJK 冷输入 128K 约 8,500 input tok/s、1M 约 5,600 input tok/s，以及 C1 prose / code 解码约 88 / 136 output tok/s。它使用自己的提示词、引擎和 DSpark 参数。<a href="https://forums.developer.nvidia.com/t/389371">作者实测与更正</a></p>
-<h3>Mooncake SSD 和 1M 验收</h3>{storage_table}<p>MiaAI 上游另有 997,530-token 检索样例和 16 路满长 KV 配置说明。16 路同时灌满的压测数据缺项。<a href="https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/tree/8ffa67d53ef15bab997399135f85e8b0910f30be">MiaAI 公开记录</a></p></section>
+<p>12 月 8 日报告的 C8 对照使用 12 月 3 日本地固定镜像和 12 月 7 日归档优化版，均为 MiaAI 派生版。此前的吞吐对比 83.82 → 107.56 tok/s 组合了固定基线的切片和优化版的整轮导出。用两轮相同的整轮口径复算为 81.56 → 107.56 tok/s（+31.9%），使用各自切片跨度复算为 83.82 → 109.84 tok/s（+31.1%）。TTFT P99 为 42.10 → 22.23 秒（−47.3%），ITL P99 为 175.09 → 211.04 毫秒（+20.5%）。第一象限图统一使用整轮吞吐和 InferenceX 的端到端交互指标。</p>
+<p>下表列出冷 prefill 和短请求的基线，包括最早的本地 MiaAI NVFP4、上游冷 prefill、EXL3 和 vLLM。C8/C16 吞吐均取自同一行注明的脚本。</p>{archive_table}
+<p>在本地 11 月的 NVFP4 记录中，相比首轮 93.79 s，启用五项 prefill 开关后 128K 冷 TTFT 降至 68.32 s（−27.2%），最快归档轮次降至 32.94 s（−64.9%）。最快归档轮次的 90 秒 C8/C16 吞吐分别比首轮高 17.9% 和 26.3%。后续持续复测曾退出。</p>
+<h3>其他四机环网方案的公开成绩</h3><ul>
+<li><code>spark-ds41f-1209</code>（vLLM，DeepSeek 原版权重）。作者的 Sonar 短请求解码在 T=1、top-p=1 时，C8/C16 为 211.0/277.3 output tok/s。独立源文本 prefill 在 131K/1M 为 10,221/9,671 input tok/s。<a href="https://github.com/christopherowen/spark-ds41f/tree/5a108e99bce702aac12a76c7cbd0da6cbb21e6b9#performance">作者的版本与测试清单</a></li>
+<li>Pico v2 Wave 12（自研运行时，作者使用 abliterated 权重及 MXFP4/FP8 路径）。<code>standard_bench</code> 的 thinking-off、T=0、输出上限 512 组，C8/C16 为 392.84/620.77 output tok/s；实际 846,432 输入 token 的冷 prefill 为 14,743.7 input tok/s。<a href="https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark/tree/fa535b1ea01298999d9050476c53555af44493bf">作者的测试条件和原始结果</a></li>
+</ul><p>上述公开成绩采用各自的权重、引擎和工作负载。两种方案的同集群 NVIDIA NVFP4、Weka 256K 一小时 C8/C16 数据缺项，四机方案的总体排名仍待同口径复测。</p>
+<h3>历史 Weka 1M 回放</h3>{million_table}<p>12 月 4 日 C8 为一小时正式回放，最长实际输入 500,944 tokens。切片吞吐按所有导出切片覆盖的跨度计算。表中 C16/C32/C48 为 900 秒扫描，C8/C16 的 Weka 1M 上游配对结果尚缺。</p>
+<h3>Mooncake SSD 和 1M 窗口验收</h3>{storage_table}<p>MiaAI 上游另有 997,530-token 检索样例和 16 路满长 KV 配置说明。16 路同时灌满的压测数据缺项。<a href="https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/tree/8ffa67d53ef15bab997399135f85e8b0910f30be">MiaAI 公开记录</a></p></section>
 <section id="optimization"><h2>算子、并行与 SSD 优化记录</h2>
 <p>以下条目引用本机前几轮测试。每个对照仅适用于所列工作负载。设备时间线采用 rank 0 采样，核函数驻留占比可以包含重叠。</p>{notes_table}</section>
 <section id="sources"><h2>来源与署名</h2><ul>

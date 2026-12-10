@@ -1,0 +1,74 @@
+[
+  {
+    "leg": "miaai-c8",
+    "status": "complete",
+    "rank0_image_config": "sha256:61f7185fb13e64b3113ceba076276390c6f2a4c2840c40eb8b795ff597635972",
+    "rank_image_configs": [
+      "sha256:61f7185fb13e64b3113ceba076276390c6f2a4c2840c40eb8b795ff597635972",
+      "sha256:6cb3cee9b4012673349bc1470fb198e7805faf32b909b552b867ff800d224a67",
+      "sha256:f3ce9d4c42ebbef709da187168ed867b5ecebbe01c88ab6682728d29868eb625",
+      "sha256:be37b3decb8b6a240589d81888e4a426c525f390223dcc03ff98fae1d25f6418"
+    ],
+    "binaries": {
+      "tensorfold-native": "ffb053da5e06499924127d497623abc7d3c8d61e0d3bf5196f9572b6c4f8bb75",
+      "tf-dsv41-lanes": "8dd1a6f454332c19882abebbeade42bb9040f16b1428044b1f722798588cb6c4",
+      "libnccl.so.2.30.7": "ddf6bad00676de287cacf21189909c7d87e56681eac37655f7e6278c6290b823"
+    },
+    "shared_settings_verified": true,
+    "receipt_sha256": "3642a2a8a14853e8cc127646d21261a8930d314167d5be55da1f3a8d4bd56d4f"
+  },
+  {
+    "leg": "optimized-c8",
+    "status": "complete",
+    "rank0_image_config": "sha256:1560dbc9d1eaa74c27ea485fc75242aa7d6f301ae76139835d3c3a7023da403b",
+    "rank_image_configs": [
+      "sha256:1560dbc9d1eaa74c27ea485fc75242aa7d6f301ae76139835d3c3a7023da403b",
+      "sha256:706fa4ce953b64715f4c6bac408b1b746e38a5b2578ea9426ae2f9c266f4fd7b",
+      "sha256:99b616902739485b35e1692822cc9afd6f563508b54c748769ce76a9aec50ae4",
+      "sha256:0736b062c6ccb937a590293618fd696766f5f5bbc679631e55b7802d99c7ea76"
+    ],
+    "binaries": {
+      "tensorfold-native": "aaf491700e70dedfde477b7948e9a3d0ce284ac612a00e66e3d8c33f502c2f00",
+      "tf-dsv41-lanes": "f71beea8c3212903f1d1ac088e06a73b179c1ba7df039b7e43a465f5d10d967d",
+      "libnccl.so.2.30.7": "ddf6bad00676de287cacf21189909c7d87e56681eac37655f7e6278c6290b823"
+    },
+    "shared_settings_verified": true,
+    "receipt_sha256": "ee9e55da569256ce2f59f116a1a083791b9a7b7d42727b244087e41f0ad158e1"
+  },
+  {
+    "leg": "miaai-c16",
+    "status": "complete",
+    "rank0_image_config": "sha256:61f7185fb13e64b3113ceba076276390c6f2a4c2840c40eb8b795ff597635972",
+    "rank_image_configs": [
+      "sha256:61f7185fb13e64b3113ceba076276390c6f2a4c2840c40eb8b795ff597635972",
+      "sha256:6cb3cee9b4012673349bc1470fb198e7805faf32b909b552b867ff800d224a67",
+      "sha256:f3ce9d4c42ebbef709da187168ed867b5ecebbe01c88ab6682728d29868eb625",
+      "sha256:be37b3decb8b6a240589d81888e4a426c525f390223dcc03ff98fae1d25f6418"
+    ],
+    "binaries": {
+      "tensorfold-native": "ffb053da5e06499924127d497623abc7d3c8d61e0d3bf5196f9572b6c4f8bb75",
+      "tf-dsv41-lanes": "8dd1a6f454332c19882abebbeade42bb9040f16b1428044b1f722798588cb6c4",
+      "libnccl.so.2.30.7": "ddf6bad00676de287cacf21189909c7d87e56681eac37655f7e6278c6290b823"
+    },
+    "shared_settings_verified": true,
+    "receipt_sha256": "c24a493bb1d62058ba48ec9937509bba66b378a0fe57597f4fa88d1e48147a10"
+  },
+  {
+    "leg": "optimized-c16",
+    "status": "complete",
+    "rank0_image_config": "sha256:1560dbc9d1eaa74c27ea485fc75242aa7d6f301ae76139835d3c3a7023da403b",
+    "rank_image_configs": [
+      "sha256:1560dbc9d1eaa74c27ea485fc75242aa7d6f301ae76139835d3c3a7023da403b",
+      "sha256:706fa4ce953b64715f4c6bac408b1b746e38a5b2578ea9426ae2f9c266f4fd7b",
+      "sha256:99b616902739485b35e1692822cc9afd6f563508b54c748769ce76a9aec50ae4",
+      "sha256:0736b062c6ccb937a590293618fd696766f5f5bbc679631e55b7802d99c7ea76"
+    ],
+    "binaries": {
+      "tensorfold-native": "aaf491700e70dedfde477b7948e9a3d0ce284ac612a00e66e3d8c33f502c2f00",
+      "tf-dsv41-lanes": "f71beea8c3212903f1d1ac088e06a73b179c1ba7df039b7e43a465f5d10d967d",
+      "libnccl.so.2.30.7": "ddf6bad00676de287cacf21189909c7d87e56681eac37655f7e6278c6290b823"
+    },
+    "shared_settings_verified": true,
+    "receipt_sha256": "eee15833d0fd3e55126dae6955a615e9a0597de7329510bb2013a5d43d24bdb5"
+  }
+]

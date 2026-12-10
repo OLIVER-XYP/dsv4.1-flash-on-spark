@@ -5,4 +5,4 @@ Mooncake SSD,December missing rank block,34.66 s cold vs 34.61 s recompute. Retu
 Mooncake SSD,December reactivation,32.97 s initial · 1.48 s GPU continuation · 1.48 s restored continuation · 1.46 s repeated,All four ranks recorded restoration after pressure from other prefixes
 NVMe contention,KV restore and Engram random reads,0.835 s isolated vs 2.608 s sharing NVMe,Indexed block restoration probe measured restore service time
 1M KV and admission,Server tokenizer boundary,1048525 input-content tokens accepted with max_tokens=1. 1048526 rejected,1048576 total context configuration. The server chat template is part of the admission budget
-1M local AgentX,Custom 14-request DAG,1048525 maximum actual input. 14 completed. TTFT P99 289.69 s,Custom DAG using AgentX tooling and unsafe override. Full Weka 1M one-hour data unavailable
+1M local AgentX,Custom 14-request DAG,1048525 maximum actual input. 14 completed. TTFT P99 289.69 s,Custom DAG using AgentX tooling and unsafe override. Separate from the Weka 1M replay

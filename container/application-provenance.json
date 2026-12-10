@@ -33,5 +33,12 @@
       "application_sha256": "0675902e9c219836c189970643d4411ce8b9153dc7647136fe0742535bb12c4c",
       "identical_loaded_sections_count": 24
     }
-  ]
+  ],
+  "registry": {
+    "tag": "docker.io/xxx2c/dsv4.1-flash-on-spark:20261210-arm64-app",
+    "digest": "sha256:de9dfbe0bad68cd384d5020ac90c7c5bd9a6ba62e5862b762ef36926c0fb0589",
+    "pull_reference": "docker.io/xxx2c/dsv4.1-flash-on-spark@sha256:de9dfbe0bad68cd384d5020ac90c7c5bd9a6ba62e5862b762ef36926c0fb0589",
+    "platform": "linux/arm64",
+    "anonymous_registry_verified": true
+  }
 }
