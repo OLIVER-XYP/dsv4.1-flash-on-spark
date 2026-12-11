@@ -279,13 +279,13 @@ figure img{{width:100%;height:auto;display:block}}figcaption,.muted{{color:var(-
 table{{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums;line-height:1.45}}thead{{background:#e9f3f2}}
 th,td{{padding:10px 12px;text-align:left;vertical-align:top;border-bottom:1px solid #e1ebeb}}tr:last-child td,tr:last-child th{{border-bottom:0}}
 tbody tr:nth-child(even){{background:#f8fbfa}}tbody th{{font-weight:600;min-width:134px}}td{{min-width:82px}}thead th{{white-space:nowrap}}code{{font-family:"IBM Plex Mono",monospace;font-size:.91em;overflow-wrap:anywhere;background:#edf5f2;border-radius:3px;padding:1px 4px}}
-ul,ol{{padding-left:24px}}li{{margin:7px 0;max-width:100ch}}footer{{padding:28px 0;color:var(--muted)}}
+ul,ol{{padding-left:24px}}li{{margin:7px 0;max-width:100ch}}
 @media(max-width:850px){{.wrap{{padding:0 22px}}.plotgrid{{grid-template-columns:1fr}}header{{padding:32px 0 26px}}}}
 @media print{{header{{background:white;color:black;border-bottom:2px solid #aaa}}header a,.kicker{{color:#244b3a}}.wrap{{padding:0 14px}}figure,tr{{break-inside:avoid}}nav{{display:none}}}}
 </style></head><body>
 <header><div class="wrap"><p class="kicker">4 × NVIDIA DGX SPARK · GB10 SM121 · TENSORFOLD TP4</p>
 <h1>DeepSeek-V4.1-Flash<br>一小时 AgentX 对照</h1>
-<p>徐云鹏 · 深圳河套学院（Shenzhen Loop Area Institute）</p><p>{args.site_date.isoformat()}（北京时间） · {validity}</p>
+<p>{args.site_date.isoformat()}（北京时间） · {validity}</p>
 <nav aria-label="报告目录"><a href="#results">吞吐与交互性</a><a href="#telemetry">真实并发与 I/O</a><a href="#controls">复现条件</a><a href="#archive">历史基线</a><a href="#optimization">优化记录</a><a href="#sources">来源</a></nav></div></header>
 <main class="wrap"><section id="results"><h2>吞吐与交互性</h2><p class="lede">{escape(main_result(current))}</p>
 <div class="plotgrid"><figure><h3>InferenceX 坐标</h3>{embed_image(x,'第一象限。横轴为 P90 端到端交互速度，纵轴为每台 GB10 的输出吞吐。各点标出配置的 AgentX 客户端数。')}
@@ -327,7 +327,7 @@ ul,ol{{padding-left:24px}}li{{margin:7px 0;max-width:100ch}}footer{{padding:28px
 <li>BertholomusAI TensorFold 与 GB10 kernel kit。 <a href="https://github.com/bertholomus/TensorFold/tree/59402086381a42c74d53053443224eec2790b4c5">引擎提交</a> · <a href="https://github.com/bertholomus/deepseek-v4.1-tensorfold-tp4-4xgb10">Kernel kit</a></li>
 <li>InferenceX 回放方法和 AIPerf/AgentX 版本。 <a href="https://inferencex.semianalysis.com/infx/agentx/methodology">InferenceX 回放</a> · <a href="https://github.com/SemiAnalysisAI/agentx-harness/tree/18015a2d77a6077bee9750c6929a889d52c7df54">AgentX 1.0.14</a></li>
 <li>NVIDIA NVFP4 模型与 SemiAnalysis Weka trace。 <a href="https://huggingface.co/nvidia/DeepSeek-V4.1-Flash-1017-NVFP4/tree/480550d349ede47a048eb65a276c5c01a06256e2">权重修订</a> · <a href="https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126-256k/tree/8fecd2fc56694469f758f0afbbb6335ad3043740">Trace 修订</a></li>
-</ul></section></main><footer class="wrap">徐云鹏 · 深圳河套学院（Shenzhen Loop Area Institute）</footer></body></html>'''
+</ul></section></main></body></html>'''
     args.html.parent.mkdir(parents=True, exist_ok=True)
     args.html.write_text(html, encoding='utf-8')
     print(args.html)

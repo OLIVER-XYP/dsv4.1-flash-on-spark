@@ -1,7 +1,5 @@
 # Reproduce the four-Spark comparison
 
-**徐云鹏 (Yunpeng Xu) · 深圳河套学院 (Shenzhen Loop Area Institute)**
-
 ## Prepare the nodes
 
 Use four NVIDIA DGX Spark GB10 systems and a switchless ConnectX-7 loop. Number the NCCL ranks in physical ring order, let the pinned recipe derive the engine’s 2D layout, and verify both neighboring links and a common Ethernet MTU on every rank. The measured Ethernet MTU was 9000. Configure key-based SSH from the head to the three followers and verify `/dev/infiniband`, Docker GPU access, uniform CUDA compatibility and a healthy local NVMe. Use a dedicated cluster or a maintenance window. The replay wrapper binds its model server to `127.0.0.1:18095` and starts and stops only the configured benchmark container group.

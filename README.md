@@ -2,8 +2,6 @@
 
 A four-node TensorFold deployment for the NVIDIA NVFP4 checkpoint, with TP4 over a switchless ConnectX-7 RoCE ring, DSpark, and SSD-backed Engram. This project extends the [MiaAI-Lab four-Spark recipe](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold).
 
-**徐云鹏 (Yunpeng Xu) · 深圳河套学院 (Shenzhen Loop Area Institute)**
-
 ## Results
 
 We replayed the same AgentX Weka 256K scenario for 3,600 seconds per arm at C8 and C16. Both arms used the pinned NVIDIA checkpoint, sampling settings, and an identical startup and warmup procedure with fresh KV. C is the number of configured agents. Branches can add in-flight HTTP requests. [HTML report](docs/report.html) · [Aggregate JSON](results/matched-20261210.json) · [Build receipts](results/matched-builds.json)
