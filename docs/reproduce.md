@@ -27,7 +27,7 @@ The matched test used the same NVIDIA PyTorch 26.07 base, PyAV 18.1.0, and site-
 ```bash
 export NCCL_LIBRARY=/opt/site/lib/libnccl.so.2.30.7
 ./container/build-local-runtime.sh spark-bench:miaai-stock spark-bench:miaai-matched
-export OPTIMIZED_APPLICATION_IMAGE=docker.io/xxx2c/dsv4.1-flash-on-spark@sha256:de9dfbe0bad68cd384d5020ac90c7c5bd9a6ba62e5862b762ef36926c0fb0589
+export OPTIMIZED_APPLICATION_IMAGE=docker.io/xxx2c/dsv4.1-flash-on-spark@sha256:a031787c84d25a33aea90d7cd9fa25a4681e1d39fb2c0b967e5a5ae83dfddd1d
 ./container/build-local-runtime.sh "$OPTIMIZED_APPLICATION_IMAGE" spark-bench:optimized-matched
 ```
 

@@ -1,7 +1,7 @@
 {
   "platform": "linux/arm64",
   "measured_image_config": "sha256:1560dbc9d1eaa74c27ea485fc75242aa7d6f301ae76139835d3c3a7023da403b",
-  "application_config": "sha256:7c335ada2bbf4a5b01e376b8806ab5c0fccf00680eb67fa7188e09e96b1adac0",
+  "application_config": "sha256:e5d7c77b44f8854a68249834848d5cc0dcdce4824a4f5b0e6df9747683b1169f",
   "runtime_base_image": "nvcr.io/nvidia/pytorch:26.07-py3",
   "runtime_base_arm64_manifest": "sha256:7531d90bcbe0e43e1f7363029c7e145ce90eebeb494a7b4695fdba0329d7c3c3",
   "runtime_base_arm64_config": "sha256:15b8de8baabe68e46afc51e88f3ccad5042013bafe8f244ec082ce0bb06d47e3",
@@ -36,9 +36,12 @@
   ],
   "registry": {
     "tag": "docker.io/xxx2c/dsv4.1-flash-on-spark:20261210-arm64-app",
-    "digest": "sha256:de9dfbe0bad68cd384d5020ac90c7c5bd9a6ba62e5862b762ef36926c0fb0589",
-    "pull_reference": "docker.io/xxx2c/dsv4.1-flash-on-spark@sha256:de9dfbe0bad68cd384d5020ac90c7c5bd9a6ba62e5862b762ef36926c0fb0589",
+    "digest": "sha256:a031787c84d25a33aea90d7cd9fa25a4681e1d39fb2c0b967e5a5ae83dfddd1d",
+    "pull_reference": "docker.io/xxx2c/dsv4.1-flash-on-spark@sha256:a031787c84d25a33aea90d7cd9fa25a4681e1d39fb2c0b967e5a5ae83dfddd1d",
     "platform": "linux/arm64",
-    "anonymous_registry_verified": true
+    "anonymous_registry_verified": true,
+    "filesystem_layers": 1,
+    "regular_files": 21,
+    "verified_application_checksums": 4
   }
 }

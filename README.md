@@ -31,10 +31,10 @@ The report includes the earlier Weka runs, 128K cold prefill and 90-second outpu
 
 ## ARM64 application image
 
-The [Docker Hub application package](https://hub.docker.com/r/xxx2c/dsv4.1-flash-on-spark) carries the TensorFold binaries and upstream notices. Assemble the runtime locally with NVIDIA PyTorch, the site NCCL library and separately downloaded model assets.
+The [Docker Hub application package](https://hub.docker.com/r/xxx2c/dsv4.1-flash-on-spark) contains the TensorFold engine, lane tool, rank-cache tool and grammar library, plus their checksums and distribution notices. Assemble the runtime locally with NVIDIA PyTorch, the site NCCL library and separately downloaded model assets.
 
 ```bash
-docker pull --platform linux/arm64 docker.io/xxx2c/dsv4.1-flash-on-spark@sha256:de9dfbe0bad68cd384d5020ac90c7c5bd9a6ba62e5862b762ef36926c0fb0589
+docker pull --platform linux/arm64 docker.io/xxx2c/dsv4.1-flash-on-spark@sha256:a031787c84d25a33aea90d7cd9fa25a4681e1d39fb2c0b967e5a5ae83dfddd1d
 ```
 
 ## Reproduce the deployment and the benchmark
